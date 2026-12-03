@@ -23,7 +23,7 @@ if (session_status() === PHP_SESSION_NONE) {
 
 header('X-Content-Type-Options: nosniff');
 
-define('GS_INTEGRITY_SEAL', 'e0cd225cd5010a11366eaabbd3f49394d24ad61abd1898b1a967db5531a885af');
+define('GS_INTEGRITY_SEAL', 'e621e46fc0458b8ec80901ec4fe8ba214674e5487e8d502b1181009144e5faef');
 
 function current_user(): ?array
 {
