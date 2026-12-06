@@ -29,10 +29,10 @@ function gs_verify_integrity(): array
 
     $expected = array (
   'includes/telemetry.php' => '84340dbf79218eed75b37d6bbbbc0f19d547755e577bf3b6c04aed4bdc1e9cdf',
-  'includes/db.php' => '7156964ae9a453747a16b1434bc38034439f3e760d436d41a2caa1538382220d',
+  'includes/db.php' => '23a7102c23c96b35ff1f0f8698c7b07191220dea5090db24f290ac94a2fa7e2f',
   'includes/oidc.php' => '5b9e474511363cb3cff0cb426b11c63dab427c8e9ba3bcc149063c29d7bc87fb',
-  'includes/engine.php' => 'cf1498d04625f4942f27f1b290909147ae9940de7b12a054c1e73917339eadcc',
-  'api/submit.php' => '570064a340ce4853ae2159eebab996409073846de5a9d7353cc9745e77f87ad8',
+  'includes/engine.php' => '83652ab8322db5a7a639a0b09266592830ff7e262db88327e72f312a92ddd40d',
+  'api/submit.php' => '56c56e0bcce4213e8e72d9cde7c990a91d6df30c4f8246379f7c58be779ea3bf',
   'api/app.php' => 'd4c983235a6940668761d692479a5d08b261964ef6c5085d1d8def79673571fa',
   'assets/js/core/engine.js' => 'bfd7177d84c427e0849a600cedc59c3f30fea59ea17f96b741f7ab4a25a65a44',
 );

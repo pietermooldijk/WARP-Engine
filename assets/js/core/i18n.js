@@ -4,9 +4,12 @@ const SUPPORTED = ["de", "en"];
 const DEFAULT_LANG = "de";
 
 function detectLang() {
+  if (location.pathname === "/cmss" || location.pathname === "/cmss.html") return "en";
   const segs = location.pathname.split("/").filter(Boolean);
   const first = segs[0];
   if (SUPPORTED.includes(first)) return first;
+  const docLang = (document.documentElement.getAttribute("lang") || "").toLowerCase();
+  if (SUPPORTED.includes(docLang)) return docLang;
   return DEFAULT_LANG;
 }
 

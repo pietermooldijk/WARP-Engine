@@ -344,3 +344,179 @@ function gs_generate_llms_txt(string $root, array $site, array $layout, array $p
 
     return @file_put_contents($root . '/llms.txt', implode("\n", $lines) . "\n") !== false;
 }
+
+function gs_gemini_json_call(array $payload, int $timeout = 10): ?array
+{
+    $apiKey = trim(get_setting('gemini_api_key', ''));
+    if ($apiKey === '') {
+        return null;
+    }
+    $lastErr = '';
+    foreach (GS_GEMINI_MODELS as $model) {
+        $endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' . $model . ':generateContent?key=' . rawurlencode($apiKey);
+        $res = gs_http('POST', $endpoint, [
+            'json'           => $payload,
+            'timeout'        => $timeout,
+            'connectTimeout' => 4,
+        ]);
+        if (empty($res['ok']) || !is_array($res['json'])) {
+            $lastErr = $model . ': ' . ($res['json']['error']['message'] ?? $res['error'] ?? ('HTTP ' . ($res['status'] ?? 0)));
+            continue;
+        }
+        $rawText = (string) ($res['json']['candidates'][0]['content']['parts'][0]['text'] ?? '');
+        $parsed = json_decode($rawText, true);
+        if (is_array($parsed)) {
+            return $parsed;
+        }
+        $lastErr = $model . ': Ungültiges JSON von Gemini';
+    }
+    if ($lastErr !== '' && function_exists('gs_log_error')) {
+        gs_log_error('gemini', $lastErr);
+    }
+    return null;
+}
+
+/**
+ * 1. Stiller Alt-Text-Generator für hochgeladene Bilder (Multimodal).
+ */
+function gs_gemini_image_alt(string $absFilePath, string $lang = 'de'): ?string
+{
+    if (!is_file($absFilePath) || filesize($absFilePath) > 4 * 1024 * 1024) {
+        return null;
+    }
+    $ext = strtolower(pathinfo($absFilePath, PATHINFO_EXTENSION));
+    $mimeMap = ['jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'png' => 'image/png', 'webp' => 'image/webp'];
+    if (!isset($mimeMap[$ext])) {
+        return null;
+    }
+    $bytes = @file_get_contents($absFilePath);
+    if (!is_string($bytes) || $bytes === '') {
+        return null;
+    }
+    $langPrompt = $lang === 'en' ? 'Englisch' : 'Deutsch';
+    $parsed = gs_gemini_json_call([
+        'contents' => [[
+            'role'  => 'user',
+            'parts' => [
+                ['text' => "Erstelle einen sachlichen, barrierefreien Alt-Text auf {$langPrompt} (max. 120 Zeichen, ohne 'Ein Bild von...' davor). Antworte als JSON {\"alt\":\"...\"}."],
+                ['inlineData' => ['mimeType' => $mimeMap[$ext], 'data' => base64_encode($bytes)]],
+            ],
+        ]],
+        'generationConfig' => [
+            'temperature'      => 0.2,
+            'responseMimeType' => 'application/json',
+            'responseSchema'   => [
+                'type'       => 'OBJECT',
+                'properties' => ['alt' => ['type' => 'STRING']],
+                'required'   => ['alt'],
+            ],
+        ],
+    ], 12);
+    $alt = trim((string) ($parsed['alt'] ?? ''));
+    return $alt !== '' ? mb_substr($alt, 0, 140) : null;
+}
+
+/**
+ * 2. Excerpt & Kategorie für Journal-Posts (nur wenn leer gelassen).
+ */
+function gs_gemini_journal_fill(string $title, string $content, string $lang = 'de'): ?array
+{
+    $plain = trim(preg_replace('/\s+/', ' ', strip_tags($content)) ?? '');
+    if ($plain === '') {
+        return null;
+    }
+    $langLabel = $lang === 'en' ? 'Englisch' : 'Deutsch';
+    $parsed = gs_gemini_json_call([
+        'contents' => [[
+            'role'  => 'user',
+            'parts' => [['text' => "Fasse diesen eigenen Artikel sachlich auf {$langLabel} in 1–2 Sätzen als Teaser (excerpt, max. 180 Zeichen) zusammen und wähle 1 kurzes Thema als category (1–2 Wörter, z.B. Design, Produktion, Essay). Nichts erfinden.\n\nTitel: {$title}\nInhalt:\n" . mb_substr($plain, 0, 4000)]],
+        ]],
+        'generationConfig' => [
+            'temperature'      => 0.2,
+            'responseMimeType' => 'application/json',
+            'responseSchema'   => [
+                'type'       => 'OBJECT',
+                'properties' => [
+                    'excerpt'  => ['type' => 'STRING'],
+                    'category' => ['type' => 'STRING'],
+                ],
+                'required' => ['excerpt', 'category'],
+            ],
+        ],
+    ], 10);
+    if (!$parsed || empty($parsed['excerpt'])) {
+        return null;
+    }
+    return [
+        'excerpt'  => mb_substr(trim((string) $parsed['excerpt']), 0, 200),
+        'category' => mb_substr(trim((string) ($parsed['category'] ?? 'Essay')), 0, 40),
+    ];
+}
+
+/**
+ * 3. Leiser EN-Sync für Projekte, deren englische Version noch leer/fehlend ist.
+ */
+function gs_gemini_translate_project(array $projDe): ?array
+{
+    $title = trim((string) ($projDe['title'] ?? ''));
+    $tagline = trim((string) ($projDe['tagline'] ?? ''));
+    $summary = trim((string) ($projDe['summary'] ?? ''));
+    if ($title === '' && $summary === '') {
+        return null;
+    }
+    $parsed = gs_gemini_json_call([
+        'contents' => [[
+            'role'  => 'user',
+            'parts' => [['text' => "Übersetze diese Projekt-Texte stilgetreu und natürlich ins Englische (nichts hinzudichten):\nTitle: {$title}\nTagline: {$tagline}\nSummary: {$summary}"]],
+        ]],
+        'generationConfig' => [
+            'temperature'      => 0.2,
+            'responseMimeType' => 'application/json',
+            'responseSchema'   => [
+                'type'       => 'OBJECT',
+                'properties' => [
+                    'title'   => ['type' => 'STRING'],
+                    'tagline' => ['type' => 'STRING'],
+                    'summary' => ['type' => 'STRING'],
+                ],
+                'required' => ['title', 'tagline', 'summary'],
+            ],
+        ],
+    ], 10);
+    if (!$parsed || empty($parsed['title'])) {
+        return null;
+    }
+    return [
+        'title'   => trim((string) $parsed['title']),
+        'tagline' => trim((string) ($parsed['tagline'] ?? '')),
+        'summary' => trim((string) ($parsed['summary'] ?? '')),
+    ];
+}
+
+/**
+ * 4. Stille Postfach-Triage (1 kurzes Stichwort-Label für neue Einsendungen).
+ */
+function gs_gemini_triage_submission(string $formKey, array $fields): ?string
+{
+    $txt = trim(json_encode($fields, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '');
+    if ($txt === '') {
+        return null;
+    }
+    $parsed = gs_gemini_json_call([
+        'contents' => [[
+            'role'  => 'user',
+            'parts' => [['text' => "Vergib für diese Formular-Einsendung (Typ: {$formKey}) genau 1 kurzes deutsches Stichwort-Label (max. 28 Zeichen, z.B. 'Bewerbung · Regie', 'Projektanfrage · Video', 'Presse', 'Support').\n\nDaten:\n" . mb_substr($txt, 0, 1500)]],
+        ]],
+        'generationConfig' => [
+            'temperature'      => 0.1,
+            'responseMimeType' => 'application/json',
+            'responseSchema'   => [
+                'type'       => 'OBJECT',
+                'properties' => ['tag' => ['type' => 'STRING']],
+                'required'   => ['tag'],
+            ],
+        ],
+    ], 5);
+    $tag = trim((string) ($parsed['tag'] ?? ''));
+    return $tag !== '' ? mb_substr($tag, 0, 32) : null;
+}

@@ -23,7 +23,7 @@ if (session_status() === PHP_SESSION_NONE) {
 
 header('X-Content-Type-Options: nosniff');
 
-define('GS_INTEGRITY_SEAL', 'e621e46fc0458b8ec80901ec4fe8ba214674e5487e8d502b1181009144e5faef');
+define('GS_INTEGRITY_SEAL', '7578085bbaf1bb87f2494ff4625292cbc1ed74a26f9ed12ed31f28615361232d');
 
 function current_user(): ?array
 {
@@ -34,6 +34,36 @@ function current_user(): ?array
     if (defined('DB_PATH') && (($user['db_path'] ?? '') !== DB_PATH)) {
         unset($_SESSION['user']);
         return null;
+    }
+    $sid = session_id();
+    if ($sid !== '' && function_exists('get_db')) {
+        try {
+            $pdo = get_db();
+            $st = $pdo->prepare('SELECT revoked_at, last_seen FROM user_sessions WHERE session_id = :sid LIMIT 1');
+            $st->execute([':sid' => $sid]);
+            $row = $st->fetch(PDO::FETCH_ASSOC);
+            if ($row && !empty($row['revoked_at'])) {
+                unset($_SESSION['user']);
+                return null;
+            }
+            if (!$row) {
+                $pdo->prepare('INSERT OR IGNORE INTO user_sessions (session_id, user_id, user_email, user_name, ip, user_agent, created_at, last_seen) VALUES (:sid, :uid, :em, :nm, :ip, :ua, :now, :now)')
+                    ->execute([
+                        ':sid' => $sid,
+                        ':uid' => (int) ($user['id'] ?? 0),
+                        ':em'  => (string) ($user['email'] ?? ''),
+                        ':nm'  => (string) ($user['name'] ?? ''),
+                        ':ip'  => (string) ($_SERVER['REMOTE_ADDR'] ?? ''),
+                        ':ua'  => substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 220),
+                        ':now' => date('c'),
+                    ]);
+            } elseif (strtotime((string) ($row['last_seen'] ?? '')) < time() - 60) {
+                $pdo->prepare('UPDATE user_sessions SET last_seen = :now, ip = :ip WHERE session_id = :sid')
+                    ->execute([':now' => date('c'), ':ip' => (string) ($_SERVER['REMOTE_ADDR'] ?? ''), ':sid' => $sid]);
+            }
+        } catch (Throwable) {
+            // ignore session table check errors
+        }
     }
     return $user;
 }
@@ -70,10 +100,39 @@ function login(array $user): void
         'auth_provider' => (string) ($user['auth_provider'] ?? 'local'),
         'db_path'       => defined('DB_PATH') ? DB_PATH : '',
     ];
+    $sid = session_id();
+    if ($sid !== '' && function_exists('get_db')) {
+        try {
+            $now = date('c');
+            get_db()->prepare(
+                'INSERT OR REPLACE INTO user_sessions (session_id, user_id, user_email, user_name, ip, user_agent, created_at, last_seen, revoked_at)
+                 VALUES (:sid, :uid, :em, :nm, :ip, :ua, :now, :now, NULL)'
+            )->execute([
+                ':sid' => $sid,
+                ':uid' => (int) ($user['id'] ?? 0),
+                ':em'  => (string) ($user['email'] ?? ''),
+                ':nm'  => (string) ($user['name'] ?? ''),
+                ':ip'  => (string) ($_SERVER['REMOTE_ADDR'] ?? ''),
+                ':ua'  => substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 220),
+                ':now' => $now,
+            ]);
+        } catch (Throwable) {
+            // ignore
+        }
+    }
 }
 
 function logout(): void
 {
+    $sid = session_id();
+    if ($sid !== '' && function_exists('get_db')) {
+        try {
+            get_db()->prepare('UPDATE user_sessions SET revoked_at = :now WHERE session_id = :sid')
+                ->execute([':now' => date('c'), ':sid' => $sid]);
+        } catch (Throwable) {
+            // ignore
+        }
+    }
     $_SESSION = [];
     if (ini_get('session.use_cookies')) {
         $params = session_get_cookie_params();

@@ -1009,9 +1009,125 @@ function gs_webhook_verify(string $secret, ?string $rawBody = null, ?string $sig
     return hash_equals($expected, $sig);
 }
 
+function gs_smtp_read_line($sock): string
+{
+    $resp = '';
+    while (($line = fgets($sock, 515)) !== false) {
+        $resp .= $line;
+        if (strlen($line) >= 4 && $line[3] === ' ') {
+            break;
+        }
+    }
+    return $resp;
+}
+
+function gs_smtp_cmd($sock, string $cmd, array $expectCodes): bool
+{
+    fwrite($sock, $cmd . "\r\n");
+    $resp = gs_smtp_read_line($sock);
+    $code = (int) substr($resp, 0, 3);
+    return in_array($code, $expectCodes, true);
+}
+
+function gs_smtp_send(string $to, string $subject, string $htmlBody, string $from): bool
+{
+    $host = trim((string) get_setting('smtp_host', ''));
+    $port = (int) get_setting('smtp_port', '587');
+    $user = trim((string) get_setting('smtp_user', ''));
+    $pass = (string) get_setting('smtp_pass', '');
+    $enc  = strtolower(trim((string) get_setting('smtp_encryption', 'tls')));
+    if ($host === '' || $port <= 0) {
+        return false;
+    }
+
+    $remote = ($enc === 'ssl' ? 'ssl://' : 'tcp://') . $host . ':' . $port;
+    $ctx = stream_context_create(['ssl' => ['verify_peer' => true, 'verify_peer_name' => true]]);
+    $sock = @stream_socket_client($remote, $errno, $errstr, 10, STREAM_CLIENT_CONNECT, $ctx);
+    if (!$sock) {
+        return false;
+    }
+    stream_set_timeout($sock, 10);
+
+    $greet = gs_smtp_read_line($sock);
+    if ((int) substr($greet, 0, 3) !== 220) {
+        fclose($sock);
+        return false;
+    }
+    $heloHost = preg_replace('/[^a-z0-9.-]/i', '', (string) ($_SERVER['HTTP_HOST'] ?? 'localhost')) ?: 'localhost';
+    if (!gs_smtp_cmd($sock, 'EHLO ' . $heloHost, [250])) {
+        fclose($sock);
+        return false;
+    }
+    if ($enc === 'tls') {
+        if (!gs_smtp_cmd($sock, 'STARTTLS', [220])) {
+            fclose($sock);
+            return false;
+        }
+        if (!@stream_socket_enable_crypto($sock, true, STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT)) {
+            fclose($sock);
+            return false;
+        }
+        if (!gs_smtp_cmd($sock, 'EHLO ' . $heloHost, [250])) {
+            fclose($sock);
+            return false;
+        }
+    }
+    if ($user !== '') {
+        if (!gs_smtp_cmd($sock, 'AUTH LOGIN', [334])
+            || !gs_smtp_cmd($sock, base64_encode($user), [334])
+            || !gs_smtp_cmd($sock, base64_encode($pass), [235])) {
+            fclose($sock);
+            return false;
+        }
+    }
+
+    $cleanFrom = filter_var($from, FILTER_VALIDATE_EMAIL) ?: 'noreply@gametstudios.media';
+    $cleanTo = filter_var($to, FILTER_VALIDATE_EMAIL);
+    if (!$cleanTo) {
+        fclose($sock);
+        return false;
+    }
+    if (!gs_smtp_cmd($sock, 'MAIL FROM:<' . $cleanFrom . '>', [250])
+        || !gs_smtp_cmd($sock, 'RCPT TO:<' . $cleanTo . '>', [250, 251])
+        || !gs_smtp_cmd($sock, 'DATA', [354])) {
+        fclose($sock);
+        return false;
+    }
+
+    $encSubj = '=?UTF-8?B?' . base64_encode($subject) . '?=';
+    $msg = "From: Gamet Studios CMSS <{$cleanFrom}>\r\n"
+         . "To: <{$cleanTo}>\r\n"
+         . "Subject: {$encSubj}\r\n"
+         . "MIME-Version: 1.0\r\n"
+         . "Content-Type: text/html; charset=UTF-8\r\n"
+         . "Date: " . date('r') . "\r\n\r\n"
+         . str_replace("\n.", "\n..", str_replace(["\r\n", "\r"], "\n", $htmlBody));
+    $msg = str_replace("\n", "\r\n", $msg);
+
+    fwrite($sock, $msg . "\r\n.\r\n");
+    $dataResp = gs_smtp_read_line($sock);
+    gs_smtp_cmd($sock, 'QUIT', [221, 250]);
+    fclose($sock);
+    return (int) substr($dataResp, 0, 3) === 250;
+}
+
 function gs_mail(string $to, string $subject, string $htmlBody, array $opts = []): bool
 {
-    $from = (string) ($opts['from'] ?? ('no-reply@' . ($_SERVER['HTTP_HOST'] ?? 'localhost')));
+    if (gs_cloud_configured()) {
+        $cloudRes = gs_cloud_call('/v1/mail/send', [
+            'to'      => $to,
+            'subject' => $subject,
+            'html'    => $htmlBody,
+        ], 12);
+        if (!empty($cloudRes['ok'])) {
+            return true;
+        }
+    }
+    $defaultFrom = trim((string) get_setting('smtp_from', 'noreply@gametstudios.media')) ?: 'noreply@gametstudios.media';
+    $from = (string) ($opts['from'] ?? $defaultFrom);
+    if (trim((string) get_setting('smtp_host', '')) !== '') {
+        return gs_smtp_send($to, $subject, $htmlBody, $from);
+    }
     $headers = [
         'MIME-Version: 1.0',
         'Content-Type: text/html; charset=UTF-8',
@@ -1344,4 +1460,265 @@ function gs_flags_list(): array
         $out[$name] = in_array(strtolower((string) $r['value']), ['1', 'true', 'yes', 'on'], true);
     }
     return $out;
+}
+
+// ============================================================================
+// 11. Gamet Studios Cloud Core (C++20 Compute Backend Client)
+// ============================================================================
+
+function gs_cloud_configured(): bool
+{
+    if (get_setting('gs_master_consent', '0') !== '1') {
+        return false;
+    }
+    return trim((string) get_setting('cloud_core_url', '')) !== '';
+}
+
+function gs_cloud_call(string $path, array $payload = [], int $timeout = 8): array
+{
+    if (get_setting('gs_master_consent', '0') !== '1') {
+        return ['ok' => false, 'status' => 403, 'body' => '', 'json' => null, 'error' => 'Datenschutz-Einwilligung erforderlich'];
+    }
+    $baseUrl = rtrim(trim((string) get_setting('cloud_core_url', '')), '/');
+    if ($baseUrl === '') {
+        return ['ok' => false, 'status' => 0, 'body' => '', 'json' => null, 'error' => 'Cloud Core URL nicht konfiguriert'];
+    }
+    $secret = trim((string) get_setting('cloud_core_secret', ''));
+    $siteId = function_exists('gs_instance_id') ? gs_instance_id() : 'default';
+    if (!isset($payload['site_id'])) {
+        $payload['site_id'] = $siteId;
+    }
+
+    $headers = [
+        'Content-Type' => 'application/json',
+        'X-GS-Site-Id' => $siteId,
+    ];
+    if ($secret !== '') {
+        $headers['X-GS-Compute-Key'] = $secret;
+    }
+
+    $res = gs_http('POST', $baseUrl . '/' . ltrim($path, '/'), [
+        'headers' => $headers,
+        'json'    => $payload,
+        'timeout' => $timeout,
+    ]);
+    if (empty($res['ok'])) {
+        gs_log_error('cloud-core', $path . ' fehlgeschlagen: ' . ($res['error'] ?: ('HTTP ' . ($res['status'] ?? 0))));
+    }
+    return $res;
+}
+
+function gs_log_error(string $source, string $message, array $ctx = [], string $level = 'error'): void
+{
+    try {
+        $pdo = get_db();
+        $stmt = $pdo->prepare(
+            'INSERT INTO error_logs (level, source, message, context_json, ip, created_at)
+             VALUES (:lvl, :src, :msg, :ctx, :ip, :ts)'
+        );
+        $stmt->execute([
+            ':lvl' => substr($level, 0, 20),
+            ':src' => substr($source, 0, 80),
+            ':msg' => substr($message, 0, 2000),
+            ':ctx' => (string) json_encode($ctx, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            ':ip'  => (string) ($_SERVER['REMOTE_ADDR'] ?? ''),
+            ':ts'  => date('c'),
+        ]);
+        $pdo->exec('DELETE FROM error_logs WHERE id NOT IN (SELECT id FROM error_logs ORDER BY id DESC LIMIT 250)');
+    } catch (Throwable) {
+        // ignore logging failure
+    }
+}
+
+function gs_get_error_logs(int $limit = 100): array
+{
+    try {
+        $pdo = get_db();
+        $stmt = $pdo->prepare('SELECT * FROM error_logs ORDER BY id DESC LIMIT :lim');
+        $stmt->bindValue(':lim', max(1, min(250, $limit)), PDO::PARAM_INT);
+        $stmt->execute();
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    } catch (Throwable) {
+        return [];
+    }
+}
+
+// ============================================================================
+// 12. TOTP 2FA (RFC 6238 — kompatibel mit Google/Apple Authenticator, 1Password)
+// ============================================================================
+
+function gs_totp_secret(int $bytes = 20): string
+{
+    $alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+    $raw = random_bytes(max(10, $bytes));
+    $out = '';
+    $buf = 0;
+    $bits = 0;
+    for ($i = 0; $i < strlen($raw); $i++) {
+        $buf = ($buf << 8) | ord($raw[$i]);
+        $bits += 8;
+        while ($bits >= 5) {
+            $bits -= 5;
+            $out .= $alphabet[($buf >> $bits) & 31];
+        }
+    }
+    if ($bits > 0) {
+        $out .= $alphabet[($buf << (5 - $bits)) & 31];
+    }
+    return $out;
+}
+
+function gs_base32_decode(string $b32): string
+{
+    $alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+    $clean = strtoupper(preg_replace('/[^A-Z2-7]/i', '', $b32));
+    $buf = 0;
+    $bits = 0;
+    $out = '';
+    for ($i = 0; $i < strlen($clean); $i++) {
+        $pos = strpos($alphabet, $clean[$i]);
+        if ($pos === false) {
+            continue;
+        }
+        $buf = ($buf << 5) | $pos;
+        $bits += 5;
+        if ($bits >= 8) {
+            $bits -= 8;
+            $out .= chr(($buf >> $bits) & 255);
+        }
+    }
+    return $out;
+}
+
+function gs_totp_code(string $base32Secret, int $slice): string
+{
+    $key = gs_base32_decode($base32Secret);
+    if ($key === '') {
+        return '';
+    }
+    $timeBytes = pack('N*', 0) . pack('N*', $slice);
+    $hash = hash_hmac('sha1', $timeBytes, $key, true);
+    $offset = ord($hash[19]) & 0x0F;
+    $val = ((ord($hash[$offset]) & 0x7F) << 24)
+         | ((ord($hash[$offset + 1]) & 0xFF) << 16)
+         | ((ord($hash[$offset + 2]) & 0xFF) << 8)
+         | (ord($hash[$offset + 3]) & 0xFF);
+    return str_pad((string) ($val % 1000000), 6, '0', STR_PAD_LEFT);
+}
+
+function gs_totp_verify(string $base32Secret, string $code, int $window = 1): bool
+{
+    $clean = preg_replace('/\D/', '', $code);
+    if (strlen($clean) !== 6 || $base32Secret === '') {
+        return false;
+    }
+    $nowSlice = (int) floor(time() / 30);
+    for ($i = -$window; $i <= $window; $i++) {
+        $expected = gs_totp_code($base32Secret, $nowSlice + $i);
+        if ($expected !== '' && hash_equals($expected, $clean)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function gs_totp_uri(string $email, string $secret, string $issuer = 'Gamet Studios CMSS'): string
+{
+    $label = rawurlencode($issuer . ':' . $email);
+    return 'otpauth://totp/' . $label . '?secret=' . rawurlencode($secret) . '&issuer=' . rawurlencode($issuer) . '&digits=6&period=30';
+}
+
+// ============================================================================
+// 13. Nativer A4 PDF-1.4 Generator (Fallback ohne Cloud Core)
+// ============================================================================
+
+function gs_pdf_winansi_escape(string $s): string
+{
+    $converted = function_exists('iconv') ? @iconv('UTF-8', 'Windows-1252//TRANSLIT//IGNORE', $s) : false;
+    if (!is_string($converted) || $converted === '') {
+        $converted = preg_replace('/[^\x20-\x7E]/', ' ', $s) ?? '';
+    }
+    $out = '';
+    $len = strlen($converted);
+    for ($i = 0; $i < $len; $i++) {
+        $ch = $converted[$i];
+        $ord = ord($ch);
+        if ($ch === '(' || $ch === ')' || $ch === '\\') {
+            $out .= '\\' . $ch;
+        } elseif ($ord >= 32) {
+            $out .= $ch;
+        } elseif ($ch === "\t") {
+            $out .= '  ';
+        }
+    }
+    return $out;
+}
+
+function gs_build_a4_pdf(string $title, array $lines): string
+{
+    $wrapped = [];
+    foreach ($lines as $raw) {
+        foreach (explode("\n", str_replace(["\r\n", "\r"], "\n", (string) $raw)) as $seg) {
+            $chunks = mb_str_split($seg, 88, 'UTF-8');
+            if (empty($chunks)) {
+                $wrapped[] = '';
+            } else {
+                foreach ($chunks as $c) {
+                    $wrapped[] = $c;
+                }
+            }
+        }
+    }
+
+    $pagesLines = array_chunk($wrapped, 48);
+    if (empty($pagesLines)) {
+        $pagesLines = [['']];
+    }
+
+    // Objekte: 1=Catalog, 2=Pages, 3=Font, danach pro Seite (Page + Content)
+    $objs = [];
+    $objs[1] = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+    $objs[3] = "3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n";
+
+    $pageIds = [];
+    $nextId = 4;
+    foreach ($pagesLines as $pIdx => $pLines) {
+        $pageId = $nextId++;
+        $contId = $nextId++;
+        $pageIds[] = $pageId;
+
+        $stream = "BT\n";
+        if ($pIdx === 0) {
+            $stream .= "/F1 15 Tf\n48 790 Td\n(" . gs_pdf_winansi_escape($title) . ") Tj\n";
+            $stream .= "/F1 10 Tf\n0 -24 Td\n";
+        } else {
+            $stream .= "/F1 10 Tf\n48 790 Td\n";
+        }
+        foreach ($pLines as $ln) {
+            $stream .= "(" . gs_pdf_winansi_escape($ln) . ") Tj\n0 -14 Td\n";
+        }
+        $stream .= "ET\n";
+
+        $objs[$pageId] = "{$pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents {$contId} 0 R >>\nendobj\n";
+        $objs[$contId] = "{$contId} 0 obj\n<< /Length " . strlen($stream) . " >>\nstream\n{$stream}endstream\nendobj\n";
+    }
+
+    $kids = implode(' ', array_map(static fn (int $id): string => $id . ' 0 R', $pageIds));
+    $objs[2] = "2 0 obj\n<< /Type /Pages /Kids [{$kids}] /Count " . count($pageIds) . " >>\nendobj\n";
+    ksort($objs);
+
+    $pdf = "%PDF-1.4\n";
+    $offsets = [];
+    foreach ($objs as $id => $body) {
+        $offsets[$id] = strlen($pdf);
+        $pdf .= $body;
+    }
+    $xrefPos = strlen($pdf);
+    $total = count($objs) + 1;
+    $pdf .= "xref\n0 {$total}\n0000000000 65535 f \n";
+    foreach ($offsets as $off) {
+        $pdf .= sprintf("%010d 00000 n \n", $off);
+    }
+    $pdf .= "trailer\n<< /Size {$total} /Root 1 0 R >>\nstartxref\n{$xrefPos}\n%%EOF\n";
+    return $pdf;
 }

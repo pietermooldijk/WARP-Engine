@@ -1,6 +1,9 @@
 <?php
 require_once __DIR__ . '/../includes/db.php';
 require_once __DIR__ . '/../includes/discord.php';
+if (is_file(__DIR__ . '/../includes/gemini_seo.php')) {
+    require_once __DIR__ . '/../includes/gemini_seo.php';
+}
 
 header('Content-Type: application/json; charset=utf-8');
 
@@ -93,10 +96,25 @@ try {
         ':data_json' => json_encode($fields, JSON_UNESCAPED_UNICODE),
         ':created_at' => date('c'),
     ]);
+    $insertedId = (int) $pdo->lastInsertId();
 } catch (Throwable $e) {
     http_response_code(500);
     echo json_encode(['ok' => false, 'error' => 'storage_failed']);
     exit;
+}
+
+// Stille Gemini-Triage (1 kurzes Stichwort-Label, best-effort, blockiert niemals das Formular)
+try {
+    if (function_exists('gs_gemini_triage_submission') && trim((string) get_setting('gemini_api_key', '')) !== '') {
+        $aiTag = gs_gemini_triage_submission($formKey, $fields);
+        if ($aiTag !== null && $aiTag !== '') {
+            $fields['_ai_tag'] = $aiTag;
+            $pdo->prepare('UPDATE submissions SET data_json = :dj WHERE id = :id')
+                ->execute([':dj' => json_encode($fields, JSON_UNESCAPED_UNICODE), ':id' => $insertedId]);
+        }
+    }
+} catch (Throwable $e) {
+    // absichtlich ignoriert
 }
 
 // Benachrichtigung ist best-effort — ein Discord-Ausfall darf die bereits

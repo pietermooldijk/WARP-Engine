@@ -65,6 +65,12 @@ function get_db(): PDO
     if (!in_array('role', $userColumns, true)) {
         $pdo->exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'");
     }
+    if (!in_array('totp_secret', $userColumns, true)) {
+        $pdo->exec("ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''");
+    }
+    if (!in_array('totp_enabled', $userColumns, true)) {
+        $pdo->exec("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0");
+    }
 
     // Migration: "beantwortet"-Status wurde nachträglich ergänzt.
     $columns = $pdo->query("PRAGMA table_info(submissions)")->fetchAll(PDO::FETCH_COLUMN, 1);
@@ -117,6 +123,48 @@ function get_db(): PDO
         )
     ');
     $pdo->exec('CREATE INDEX IF NOT EXISTS idx_app_records_ns ON app_records(namespace)');
+
+    // Error-Log für CMSS- & Client-Fehlermeldungen
+    $pdo->exec('
+        CREATE TABLE IF NOT EXISTS error_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            level TEXT NOT NULL DEFAULT "error",
+            source TEXT NOT NULL DEFAULT "cms",
+            message TEXT NOT NULL,
+            context_json TEXT NOT NULL DEFAULT "{}",
+            ip TEXT NOT NULL DEFAULT "",
+            created_at TEXT NOT NULL
+        )
+    ');
+
+    // Passwort-Reset-Tokens (Team-Login)
+    $pdo->exec('
+        CREATE TABLE IF NOT EXISTS password_resets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            token_hash TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            used_at TEXT,
+            created_at TEXT NOT NULL
+        )
+    ');
+    $pdo->exec('CREATE INDEX IF NOT EXISTS idx_pw_reset_hash ON password_resets(token_hash)');
+
+    // Aktive CMSS-Sessions (Geräte-Übersicht & Remote-Abmeldung)
+    $pdo->exec('
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL UNIQUE,
+            user_id INTEGER NOT NULL,
+            user_email TEXT NOT NULL DEFAULT "",
+            user_name TEXT NOT NULL DEFAULT "",
+            ip TEXT NOT NULL DEFAULT "",
+            user_agent TEXT NOT NULL DEFAULT "",
+            created_at TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            revoked_at TEXT
+        )
+    ');
 
     // TTL Cache für Engine & Apps
     $pdo->exec('
