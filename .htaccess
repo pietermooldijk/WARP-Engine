@@ -2,6 +2,9 @@ DirectoryIndex index.html index.php
 Options -MultiViews -Indexes +SymLinksIfOwnerMatch
 RewriteEngine On
 
+# Standard-Hoster-404 (Apache/Plesk) immer auf die WARP Engine umleiten
+ErrorDocument 404 /api/app.php?action=warp_404
+
 # 0) Interne Systemordner (storage, includes, tools) und versteckte/DB-Dateien
 #    strikt vor jedem direkten HTTP-Zugriff sperren (403 Forbidden)
 RewriteRule ^(storage|includes|tools)(/|$) - [F,L]
@@ -25,3 +28,9 @@ RewriteRule ^ /%1 [R=301,L,QSA]
 RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{DOCUMENT_ROOT}/$1.html -f
 RewriteRule ^(.+?)/?$ $1.html [L,QSA]
+
+# 3) WARP Engine 404-Catch-All: Alle nicht existierenden URLs direkt an die WARP Engine
+#    übergeben, damit Standard-404-Seiten von Hostern zuverlässig umgangen werden
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule ^ api/app.php?action=warp_404 [L,QSA]

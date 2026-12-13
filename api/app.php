@@ -10,6 +10,11 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../includes/engine.php';
 
+// WARP Engine 404-Einstiegspunkt (wird von .htaccess / ErrorDocument direkt angesprochen)
+if (($_GET['action'] ?? '') === 'warp_404') {
+    gs_send_404();
+}
+
 $engine = gs_boot_engine();
 $appSlug = (string) ($_GET['app'] ?? '');
 

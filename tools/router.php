@@ -46,4 +46,6 @@ if (is_dir($file)) {
     }
 }
 
-return false; // 404 vom eingebauten PHP-Server
+// WARP Engine 404-Handler (umgeht Standard-404 des eingebauten PHP-Servers)
+require_once $root . '/includes/engine.php';
+gs_send_404($uri);

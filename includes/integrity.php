@@ -31,9 +31,9 @@ function gs_verify_integrity(): array
   'includes/telemetry.php' => '84340dbf79218eed75b37d6bbbbc0f19d547755e577bf3b6c04aed4bdc1e9cdf',
   'includes/db.php' => '23a7102c23c96b35ff1f0f8698c7b07191220dea5090db24f290ac94a2fa7e2f',
   'includes/oidc.php' => '5b9e474511363cb3cff0cb426b11c63dab427c8e9ba3bcc149063c29d7bc87fb',
-  'includes/engine.php' => '83652ab8322db5a7a639a0b09266592830ff7e262db88327e72f312a92ddd40d',
+  'includes/engine.php' => 'a4dcb5629d14ac25463a765a6dc1842cdb869a45b8412c8408ff35e55554acdd',
   'api/submit.php' => '56c56e0bcce4213e8e72d9cde7c990a91d6df30c4f8246379f7c58be779ea3bf',
-  'api/app.php' => 'd4c983235a6940668761d692479a5d08b261964ef6c5085d1d8def79673571fa',
+  'api/app.php' => '2359eaa11c4959e2912b01699a73ecf9e4ebfdb389df583a705eb77be87e2205',
   'assets/js/core/engine.js' => 'bfd7177d84c427e0849a600cedc59c3f30fea59ea17f96b741f7ab4a25a65a44',
 );
     $root = dirname(__DIR__);

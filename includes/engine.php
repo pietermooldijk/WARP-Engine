@@ -1722,3 +1722,553 @@ function gs_build_a4_pdf(string $title, array $lines): string
     $pdf .= "trailer\n<< /Size {$total} /Root 1 0 R >>\nstartxref\n{$xrefPos}\n%%EOF\n";
     return $pdf;
 }
+
+// ============================================================================
+// 14. WARP Engine Fehlerseiten & 404-Handler (umgeht Standard-Hoster-404)
+// ============================================================================
+
+function gs_detect_request_path(?string $requestedPath = null): string
+{
+    $raw = $requestedPath;
+    if ($raw === null || $raw === '') {
+        $raw = (string) ($_SERVER['REDIRECT_URL'] ?? $_SERVER['REQUEST_URI'] ?? '/');
+    }
+    $parsed = parse_url($raw, PHP_URL_PATH);
+    $path = is_string($parsed) && $parsed !== '' ? rawurldecode($parsed) : '/';
+    if ($path === '' || $path[0] !== '/') {
+        $path = '/' . ltrim($path, '/');
+    }
+    // Verhindern, dass interne Rewrite-Ziele als angefragter Pfad angezeigt werden
+    if (preg_match('#^/api/app\.php$#i', $path) && !empty($_SERVER['REQUEST_URI'])) {
+        $orig = parse_url((string) $_SERVER['REQUEST_URI'], PHP_URL_PATH);
+        if (is_string($orig) && $orig !== '' && !preg_match('#^/api/app\.php$#i', $orig)) {
+            $path = rawurldecode($orig);
+        }
+    }
+    return $path;
+}
+
+function gs_detect_lang(string $path): string
+{
+    if (preg_match('#^/en(?:/|$)#i', $path)) {
+        return 'en';
+    }
+    if (preg_match('#^/de(?:/|$)#i', $path)) {
+        return 'de';
+    }
+    $acceptLang = strtolower((string) ($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? ''));
+    if ($acceptLang !== '') {
+        $dePos = strpos($acceptLang, 'de');
+        $enPos = strpos($acceptLang, 'en');
+        if ($enPos !== false && ($dePos === false || $enPos < $dePos)) {
+            return 'en';
+        }
+    }
+    return 'de';
+}
+
+function gs_load_site_meta_safe(): array
+{
+    $siteFile = dirname(__DIR__) . '/data/site.json';
+    if (!is_file($siteFile)) {
+        return [];
+    }
+    $raw = @file_get_contents($siteFile);
+    if (!is_string($raw) || $raw === '') {
+        return [];
+    }
+    $decoded = json_decode($raw, true);
+    return is_array($decoded) ? $decoded : [];
+}
+
+function gs_check_site_redirects(string $path): void
+{
+    $site = gs_load_site_meta_safe();
+    $redirects = $site['redirects'] ?? null;
+    if (!is_array($redirects) || $redirects === []) {
+        return;
+    }
+    $normHere = rtrim($path, '/') ?: '/';
+    foreach ($redirects as $rule) {
+        if (!is_array($rule)) {
+            continue;
+        }
+        $from = rtrim(trim((string) ($rule['from'] ?? '')), '/') ?: '/';
+        $to = trim((string) ($rule['to'] ?? ''));
+        if ($from === $normHere && $to !== '' && $to !== $normHere && !preg_match('/[\r\n]/', $to)) {
+            $code = ((int) ($rule['status'] ?? 301)) === 302 ? 302 : 301;
+            http_response_code($code);
+            header('Location: ' . $to, true, $code);
+            header('X-Warp-Engine: ' . GS_ENGINE_CODENAME . '/' . GS_ENGINE_VERSION);
+            exit;
+        }
+    }
+}
+
+function gs_render_404(?string $requestedPath = null, array $opts = []): string
+{
+    $path = gs_detect_request_path($requestedPath);
+    $lang = in_array($opts['lang'] ?? '', ['de', 'en'], true) ? (string) $opts['lang'] : gs_detect_lang($path);
+    $root = dirname(__DIR__);
+    $site = gs_load_site_meta_safe();
+
+    $brandName = trim((string) ($site['brand']['name'] ?? 'Gamet Studios')) ?: 'Gamet Studios';
+    $favicon = is_file($root . '/assets/icons/favicon.png') ? '/assets/icons/favicon.png' : '';
+
+    // Intelligente Startseiten-URL (funktioniert sowohl mit /de/ & /en/ als auch Standalone-WARP-Apps)
+    $homeUrl = '/';
+    if ($lang === 'en' && is_dir($root . '/en')) {
+        $homeUrl = '/en/';
+    } elseif ($lang === 'de' && is_dir($root . '/de')) {
+        $homeUrl = '/de/';
+    } elseif (is_dir($root . '/de')) {
+        $homeUrl = '/de/';
+    }
+
+    // Optionale Quick-Links aus site.json (maximal 5)
+    $navLinks = [];
+    if (isset($site['nav'][$lang]) && is_array($site['nav'][$lang])) {
+        foreach (array_slice($site['nav'][$lang], 0, 5) as $item) {
+            if (!empty($item['label']) && !empty($item['href'])) {
+                $navLinks[] = [
+                    'label' => (string) $item['label'],
+                    'href'  => (string) $item['href'],
+                ];
+            }
+        }
+    }
+
+    $copy = $lang === 'en' ? [
+        'title'     => '404 — Page Not Found',
+        'eyebrow'   => GS_ENGINE_CODENAME . ' ENGINE · HTTP 404',
+        'heading'   => 'Page not found.',
+        'subtitle'  => 'The link you entered does not exist or has been moved. Check the URL for typos or jump back to the start.',
+        'pathLabel' => 'Requested path',
+        'copyBtn'   => 'Copy',
+        'copiedBtn' => 'Copied',
+        'homeBtn'   => 'Back to Home',
+        'backBtn'   => 'Go Back',
+        'navTitle'  => 'Quick navigation',
+        'poweredBy' => 'Handled by ' . GS_ENGINE_NAME . ' v' . GS_ENGINE_VERSION,
+    ] : [
+        'title'     => '404 — Seite nicht gefunden',
+        'eyebrow'   => GS_ENGINE_CODENAME . ' ENGINE · HTTP 404',
+        'heading'   => 'Seite nicht gefunden.',
+        'subtitle'  => 'Der eingegebene Link existiert nicht (mehr) oder wurde verschoben. Prüfe die Adresse auf Tippfehler oder kehre zur Startseite zurück.',
+        'pathLabel' => 'Aufgerufener Pfad',
+        'copyBtn'   => 'Kopieren',
+        'copiedBtn' => 'Kopiert',
+        'homeBtn'   => 'Zur Startseite',
+        'backBtn'   => 'Zurück',
+        'navTitle'  => 'Schnellzugriff',
+        'poweredBy' => 'Bereitgestellt von ' . GS_ENGINE_NAME . ' v' . GS_ENGINE_VERSION,
+    ];
+
+    $e = static fn (string $s): string => htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+
+    $safeTitle = $e($copy['title'] . ' — ' . $brandName);
+    $safeBrand = $e($brandName);
+    $safePath = $e($path);
+    $safeHome = $e($homeUrl);
+    $faviconTag = $favicon !== '' ? '<link rel="icon" type="image/png" href="' . $e($favicon) . '" />' : '';
+
+    $quickNavHtml = '';
+    if ($navLinks !== []) {
+        $linksMarkup = '';
+        foreach ($navLinks as $lnk) {
+            $linksMarkup .= '<a class="warp-404__chip" href="' . $e($lnk['href']) . '">' . $e($lnk['label']) . '</a>';
+        }
+        $quickNavHtml = '<nav class="warp-404__nav" aria-label="' . $e($copy['navTitle']) . '">'
+            . '<span class="warp-404__nav-label">' . $e($copy['navTitle']) . '</span>'
+            . '<div class="warp-404__chips">' . $linksMarkup . '</div>'
+            . '</nav>';
+    }
+
+    $copiedJs = json_encode($copy['copiedBtn'], JSON_UNESCAPED_UNICODE);
+    $copyJs = json_encode($copy['copyBtn'], JSON_UNESCAPED_UNICODE);
+    $homeJs = json_encode($homeUrl, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+
+    return <<<HTML
+<!doctype html>
+<html lang="{$lang}" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>{$safeTitle}</title>
+  {$faviconTag}
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('gs-theme');
+        if (saved === 'light' || saved === 'dark') {
+          document.documentElement.setAttribute('data-theme', saved);
+        } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+          document.documentElement.setAttribute('data-theme', 'light');
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <style>
+    :root, :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #060607;
+      --bg-elev: #0e0e10;
+      --surface: #111114;
+      --surface-hover: #1b1b20;
+      --fg: #f5f5f6;
+      --fg-muted: #a1a1aa;
+      --fg-subtle: #71717a;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --accent: #ba52ba;
+      --accent-hover: #a143a1;
+      --accent-rgb: 186, 82, 186;
+      --accent-2-rgb: 45, 205, 255;
+      --grid-color: rgba(255, 255, 255, 0.035);
+      --shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #fafaf9;
+      --bg-elev: #ffffff;
+      --surface: #f4f4f3;
+      --surface-hover: #e9e9e7;
+      --fg: #0a0a0b;
+      --fg-muted: #52525b;
+      --fg-subtle: #71717a;
+      --border: rgba(10, 10, 11, 0.09);
+      --border-strong: rgba(10, 10, 11, 0.16);
+      --accent: #a84da8;
+      --accent-hover: #8c3b8c;
+      --accent-rgb: 168, 77, 168;
+      --accent-2-rgb: 14, 165, 233;
+      --grid-color: rgba(10, 10, 11, 0.04);
+      --shadow: 0 24px 60px rgba(10, 10, 11, 0.08);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    body {
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: clamp(1.25rem, 4vw, 2.5rem);
+      position: relative;
+      overflow-x: hidden;
+      background-image:
+        radial-gradient(circle at 18% 14%, rgba(var(--accent-rgb), 0.22), transparent 36%),
+        radial-gradient(circle at 84% 82%, rgba(var(--accent-2-rgb), 0.14), transparent 34%),
+        linear-gradient(to right, var(--grid-color) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-color) 1px, transparent 1px);
+      background-size: 100% 100%, 100% 100%, 42px 42px, 42px 42px;
+    }
+    .warp-404 {
+      width: 100%;
+      max-width: 640px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: clamp(1.75rem, 4.5vw, 3rem);
+      box-shadow: var(--shadow);
+      position: relative;
+      overflow: hidden;
+    }
+    .warp-404::before {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 2px;
+      background: linear-gradient(90deg, transparent, var(--accent), rgba(var(--accent-2-rgb), 0.85), transparent);
+      opacity: 0.9;
+    }
+    .warp-404__eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.35rem 0.8rem;
+      border-radius: 999px;
+      background: rgba(var(--accent-rgb), 0.12);
+      border: 1px solid rgba(var(--accent-rgb), 0.28);
+      color: var(--fg);
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.11em;
+      text-transform: uppercase;
+    }
+    .warp-404__dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 10px var(--accent);
+    }
+    .warp-404__code {
+      margin: 1rem 0 0.2rem;
+      font-size: clamp(4.2rem, 13vw, 6.8rem);
+      font-weight: 800;
+      line-height: 0.96;
+      letter-spacing: -0.05em;
+      background: linear-gradient(135deg, var(--fg) 30%, var(--accent) 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    .warp-404__title {
+      margin: 0.35rem 0 0.75rem;
+      font-size: clamp(1.45rem, 3.2vw, 2rem);
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.2;
+    }
+    .warp-404__subtitle {
+      margin: 0 0 1.5rem;
+      color: var(--fg-muted);
+      font-size: 0.98rem;
+      line-height: 1.6;
+    }
+    .warp-404__path-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.7rem 0.9rem;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      margin-bottom: 1.65rem;
+    }
+    .warp-404__path-meta {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.18rem;
+    }
+    .warp-404__path-label {
+      font-size: 0.68rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--fg-subtle);
+    }
+    .warp-404__path-val {
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.86rem;
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .warp-404__copy {
+      flex-shrink: 0;
+      appearance: none;
+      border: 1px solid var(--border-strong);
+      background: transparent;
+      color: var(--fg-muted);
+      font-size: 0.76rem;
+      font-weight: 600;
+      padding: 0.38rem 0.7rem;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: background 160ms ease, color 160ms ease, border-color 160ms ease;
+    }
+    .warp-404__copy:hover {
+      background: var(--surface-hover);
+      color: var(--fg);
+    }
+    .warp-404__actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+    }
+    .warp-404__btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      padding: 0.78rem 1.35rem;
+      border-radius: 999px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: transform 160ms ease, background 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+    }
+    .warp-404__btn:active { transform: translateY(1px); }
+    .warp-404__btn--primary {
+      background: linear-gradient(135deg, #b750b7 0%, #c96ac9 100%);
+      color: #ffffff;
+      box-shadow: 0 8px 24px rgba(var(--accent-rgb), 0.32);
+    }
+    .warp-404__btn--primary:hover {
+      background: linear-gradient(135deg, #a143a1 0%, #ba52ba 100%);
+      box-shadow: 0 10px 28px rgba(var(--accent-rgb), 0.42);
+    }
+    .warp-404__btn--ghost {
+      background: var(--surface);
+      color: var(--fg);
+      border-color: var(--border-strong);
+    }
+    .warp-404__btn--ghost:hover {
+      background: var(--surface-hover);
+    }
+    .warp-404__nav {
+      margin-top: 1.75rem;
+      padding-top: 1.35rem;
+      border-top: 1px solid var(--border);
+    }
+    .warp-404__nav-label {
+      display: block;
+      font-size: 0.72rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--fg-subtle);
+      margin-bottom: 0.65rem;
+    }
+    .warp-404__chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+    .warp-404__chip {
+      padding: 0.42rem 0.85rem;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--fg-muted);
+      font-size: 0.82rem;
+      font-weight: 500;
+      text-decoration: none;
+      transition: background 160ms ease, color 160ms ease, border-color 160ms ease;
+    }
+    .warp-404__chip:hover {
+      background: var(--surface-hover);
+      color: var(--fg);
+      border-color: var(--border-strong);
+    }
+    .warp-404__footer {
+      margin-top: 1.4rem;
+      text-align: center;
+      font-size: 0.76rem;
+      color: var(--fg-subtle);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 0.45rem 0.9rem;
+    }
+    .warp-404__footer strong {
+      color: var(--fg-muted);
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <main class="warp-404" role="main">
+    <div class="warp-404__eyebrow">
+      <span class="warp-404__dot" aria-hidden="true"></span>
+      {$e($copy['eyebrow'])}
+    </div>
+    <div class="warp-404__code" aria-hidden="true">404</div>
+    <h1 class="warp-404__title">{$e($copy['heading'])}</h1>
+    <p class="warp-404__subtitle">{$e($copy['subtitle'])}</p>
+
+    <div class="warp-404__path-box">
+      <div class="warp-404__path-meta">
+        <span class="warp-404__path-label">{$e($copy['pathLabel'])}</span>
+        <code class="warp-404__path-val" id="warp-404-path">{$safePath}</code>
+      </div>
+      <button type="button" class="warp-404__copy" id="warp-404-copy">{$e($copy['copyBtn'])}</button>
+    </div>
+
+    <div class="warp-404__actions">
+      <a class="warp-404__btn warp-404__btn--primary" href="{$safeHome}">{$e($copy['homeBtn'])}</a>
+      <button type="button" class="warp-404__btn warp-404__btn--ghost" id="warp-404-back">{$e($copy['backBtn'])}</button>
+    </div>
+
+    {$quickNavHtml}
+  </main>
+
+  <footer class="warp-404__footer">
+    <span><strong>{$safeBrand}</strong></span>
+    <span aria-hidden="true">·</span>
+    <span>{$e($copy['poweredBy'])}</span>
+  </footer>
+
+  <script>
+    (function () {
+      var backBtn = document.getElementById('warp-404-back');
+      if (backBtn) {
+        backBtn.addEventListener('click', function () {
+          if (window.history.length > 1) {
+            window.history.back();
+          } else {
+            window.location.href = {$homeJs};
+          }
+        });
+      }
+      var copyBtn = document.getElementById('warp-404-copy');
+      var pathEl = document.getElementById('warp-404-path');
+      if (copyBtn && pathEl && navigator.clipboard) {
+        copyBtn.addEventListener('click', function () {
+          navigator.clipboard.writeText(pathEl.textContent || '').then(function () {
+            copyBtn.textContent = {$copiedJs};
+            setTimeout(function () { copyBtn.textContent = {$copyJs}; }, 1800);
+          }).catch(function () {});
+        });
+      }
+    })();
+  </script>
+</body>
+</html>
+HTML;
+}
+
+function gs_send_404(?string $requestedPath = null, array $opts = []): never
+{
+    $path = gs_detect_request_path($requestedPath);
+
+    if (empty($opts['skipRedirects'])) {
+        gs_check_site_redirects($path);
+    }
+
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+
+    $accept = strtolower((string) ($_SERVER['HTTP_ACCEPT'] ?? ''));
+    $isApiPath = preg_match('#^/api(?:/|$)#i', $path) === 1;
+    $wantsJson = !empty($opts['json'])
+        || ($isApiPath && !str_contains($accept, 'text/html'))
+        || (str_contains($accept, 'application/json') && !str_contains($accept, 'text/html'));
+
+    header('X-Warp-Engine: ' . GS_ENGINE_CODENAME . '/' . GS_ENGINE_VERSION);
+    header('X-Robots-Tag: noindex, nofollow');
+
+    if ($wantsJson) {
+        gs_json([
+            'ok'     => false,
+            'status' => 404,
+            'error'  => 'Not Found',
+            'path'   => $path,
+            'engine' => GS_ENGINE_CODENAME,
+        ], 404);
+    }
+
+    http_response_code(404);
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate');
+    echo gs_render_404($path, $opts);
+    exit;
+}
