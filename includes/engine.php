@@ -1831,13 +1831,72 @@ function gs_render_404(?string $requestedPath = null, array $opts = []): string
         }
     }
 
+    $variantsDe = [
+        [
+            'prefix'   => 'Hier ist ',
+            'accent'   => 'nichts.',
+            'subtitle' => 'Entweder du hast dich vertippt, oder wir haben diese Seite in einem unbeobachteten Moment gelöscht. Beides wäre irgendwie peinlich.',
+        ],
+        [
+            'prefix'   => 'Falsch ',
+            'accent'   => 'abgebogen.',
+            'subtitle' => 'Diesen Link gibt es nicht — nicht hier, nicht im Archiv, nicht mal in unserer Fantasie. Aber netter Versuch.',
+        ],
+        [
+            'prefix'   => 'Tja. ',
+            'accent'   => '404.',
+            'subtitle' => 'Wir haben überall nach dieser Seite gesucht. Unter dem Sofa, im Serverraum, im Papierkorb. Nix.',
+        ],
+        [
+            'prefix'   => 'Komplett ',
+            'accent'   => 'verfahren.',
+            'subtitle' => 'Diese Adresse führt direkt ins digitale Nichts. Immerhin ist es hier schön ruhig.',
+        ],
+        [
+            'prefix'   => 'Gibt es ',
+            'accent'   => 'nicht.',
+            'subtitle' => 'Keine Sorge, das Internet ist nicht kaputt — nur genau dieser eine Link.',
+        ],
+    ];
+
+    $variantsEn = [
+        [
+            'prefix'   => 'Nothing ',
+            'accent'   => 'here.',
+            'subtitle' => 'Either there is a typo in the URL, or we quietly deleted this page and hoped nobody would notice.',
+        ],
+        [
+            'prefix'   => 'Wrong ',
+            'accent'   => 'turn.',
+            'subtitle' => 'This link does not exist — not here, not in the archive, not even in our imagination. Nice try though.',
+        ],
+        [
+            'prefix'   => 'Well. ',
+            'accent'   => '404.',
+            'subtitle' => 'We looked everywhere for this page. Under the couch, in the server rack, in the trash. Gone.',
+        ],
+        [
+            'prefix'   => 'Dead ',
+            'accent'   => 'end.',
+            'subtitle' => 'This address leads straight into the digital void. On the bright side, it is pretty quiet here.',
+        ],
+        [
+            'prefix'   => 'Not ',
+            'accent'   => 'found.',
+            'subtitle' => 'Do not worry, the internet is not broken — just this one specific link.',
+        ],
+    ];
+
+    $pool = $lang === 'en' ? $variantsEn : $variantsDe;
+    $pick = $pool[abs(crc32($path)) % count($pool)];
+
     $copy = $lang === 'en' ? [
         'title'        => '404 — ' . $brandName,
         'description'  => 'This page does not exist (anymore).',
-        'eyebrow'      => '404',
-        'accentWord'   => 'Not',
-        'restHeading'  => 'found.',
-        'subtitle'     => 'The page you are looking for does not exist (anymore). Use the navigation above or return to the start.',
+        'eyebrow'      => 'Error 404',
+        'prefix'       => $pick['prefix'],
+        'accentWord'   => $pick['accent'],
+        'subtitle'     => $pick['subtitle'],
         'homeBtn'      => 'Back to start',
         'secondaryBtn' => $contactUrl !== '' ? 'Write to us' : 'Go back',
         'metaStatus'   => 'Status',
@@ -1846,10 +1905,10 @@ function gs_render_404(?string $requestedPath = null, array $opts = []): string
     ] : [
         'title'        => '404 — ' . $brandName,
         'description'  => 'Diese Seite existiert nicht (mehr).',
-        'eyebrow'      => '404',
-        'accentWord'   => 'Nicht',
-        'restHeading'  => 'gefunden.',
-        'subtitle'     => 'Die Seite, die du suchst, gibt es nicht (mehr). Vielleicht findest du sie über die Navigation oben — oder kehre einfach zum Anfang zurück.',
+        'eyebrow'      => 'Fehler 404',
+        'prefix'       => $pick['prefix'],
+        'accentWord'   => $pick['accent'],
+        'subtitle'     => $pick['subtitle'],
         'homeBtn'      => 'Zur Startseite',
         'secondaryBtn' => $contactUrl !== '' ? 'Schreib uns' : 'Zurück',
         'metaStatus'   => 'Status',
@@ -1898,7 +1957,37 @@ function gs_render_404(?string $requestedPath = null, array $opts = []): string
       min-height: calc(100svh - 140px);
       display: flex;
       align-items: center;
+      text-align: left;
       padding-block: clamp(4rem, 9vw, 7.5rem);
+    }
+    .warp-404-hero .gs-hero__inner {
+      max-width: var(--container-max);
+      justify-items: start;
+      text-align: left;
+    }
+    .warp-404-hero .eyebrow {
+      margin-bottom: var(--space-2);
+    }
+    .warp-404-hero .gs-hero__title {
+      text-align: left;
+      margin-bottom: var(--space-3);
+    }
+    .warp-404-hero .gs-hero__subtitle {
+      margin-inline: 0;
+      text-align: left;
+      max-width: 60ch;
+      margin-bottom: var(--space-5);
+    }
+    .warp-404-hero .gs-hero__cta-row {
+      justify-content: flex-start;
+    }
+    .warp-404-hero .gs-hero__meta {
+      justify-content: flex-start;
+      margin-top: var(--space-7);
+    }
+    .warp-404-hero .gs-hero__meta-item {
+      align-items: flex-start;
+      padding-left: 0;
     }
     .warp-404-meta-path {
       max-width: min(44ch, 78vw);
@@ -1914,8 +2003,8 @@ function gs_render_404(?string $requestedPath = null, array $opts = []): string
   <main id="main">
     <section class="gs-hero warp-404-hero">
       <div class="gs-hero__inner">
-        <div class="gs-hero__eyebrow"><span class="gs-hero__eyebrow-dot"></span>{$e($copy['eyebrow'])}</div>
-        <h1 class="gs-hero__title"><span class="accent">{$e($copy['accentWord'])}</span> {$e($copy['restHeading'])}</h1>
+        <div class="eyebrow">{$e($copy['eyebrow'])}</div>
+        <h1 class="gs-hero__title">{$e($copy['prefix'])}<span class="accent">{$e($copy['accentWord'])}</span></h1>
         <p class="gs-hero__subtitle">{$e($copy['subtitle'])}</p>
         <div class="gs-hero__cta-row">
           <a class="btn btn--primary btn--lg" href="{$safeHome}">{$e($copy['homeBtn'])}</a>
@@ -1946,7 +2035,7 @@ function gs_render_404(?string $requestedPath = null, array $opts = []): string
 HTML;
     }
 
-    // Variante B: Standalone WARP Engine (ohne CMSS-Komponenten) — derselbe offene Editorial-/Kino-Stil
+    // Variante B: Standalone WARP Engine (ohne CMSS-Komponenten) — derselbe linksbündige Editorial-Stil
     $cssLinks = '';
     foreach (['fonts.css', 'tokens.css', 'reset.css', 'base.css', 'utilities.css'] as $cssFile) {
         if (is_file($root . '/assets/css/' . $cssFile)) {
@@ -2056,45 +2145,35 @@ HTML;
       flex: 1;
       display: flex;
       align-items: center;
-      justify-content: center;
-      padding: clamp(2.5rem, 6vw, 5rem) clamp(1.25rem, 4vw, 3rem);
+      padding: clamp(2.5rem, 6vw, 5rem) clamp(1.5rem, 5vw, 4.5rem);
       position: relative;
       z-index: 5;
-      text-align: center;
+      text-align: left;
     }
     .warp-hero {
-      max-width: 920px;
+      max-width: 1440px;
       width: 100%;
       margin-inline: auto;
       display: grid;
-      gap: 1.5rem;
+      justify-items: start;
+      gap: 1.35rem;
     }
     .warp-eyebrow {
       display: inline-flex;
       align-items: center;
-      justify-self: center;
-      gap: 0.5rem;
-      padding: 0.35rem 0.85rem 0.35rem 0.75rem;
-      border-radius: 4px;
-      background: rgba(0, 0, 0, 0.28);
-      border: 1px dashed rgba(var(--accent-gold-rgb), 0.45);
+      gap: 0.65rem;
       font-family: var(--font-mono);
-      font-size: 0.72rem;
-      font-weight: 600;
+      font-size: 0.78rem;
+      font-weight: 500;
       letter-spacing: 0.12em;
       text-transform: uppercase;
-      color: var(--fg);
-      transform: rotate(-1.1deg);
+      color: var(--fg-muted);
     }
-    :root[data-theme="light"] .warp-eyebrow {
-      background: rgba(255, 255, 255, 0.6);
-    }
-    .warp-eyebrow__dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--accent-gold);
-      box-shadow: 0 0 8px 2px rgba(var(--accent-gold-rgb), 0.65);
+    .warp-eyebrow::before {
+      content: "";
+      width: 24px;
+      height: 1px;
+      background: var(--accent);
     }
     .warp-title {
       margin: 0;
@@ -2104,6 +2183,7 @@ HTML;
       line-height: 0.98;
       letter-spacing: -0.03em;
       color: var(--fg);
+      text-align: left;
     }
     .warp-title .accent {
       background: var(--gradient-accent);
@@ -2113,16 +2193,17 @@ HTML;
       color: transparent;
     }
     .warp-sub {
-      margin: 0 auto 0.75rem;
-      max-width: 660px;
+      margin: 0 0 0.75rem;
+      max-width: 58ch;
       font-size: clamp(1.05rem, 1.4vw, 1.3rem);
       line-height: 1.45;
       color: var(--fg-muted);
       font-weight: 500;
+      text-align: left;
     }
     .warp-cta {
       display: inline-flex;
-      justify-content: center;
+      justify-content: flex-start;
       flex-wrap: wrap;
       gap: 1rem;
     }
@@ -2152,24 +2233,24 @@ HTML;
     }
     .warp-btn--ghost:hover { background: var(--surface); }
     .warp-meta {
-      margin-top: 2.5rem;
+      margin-top: 2.25rem;
       display: flex;
-      justify-content: center;
+      justify-content: flex-start;
       flex-wrap: wrap;
-      gap: 1.5rem 2.25rem;
+      gap: 1.5rem 2.5rem;
     }
     .warp-meta__item {
       display: flex;
       flex-direction: column;
-      align-items: center;
+      align-items: flex-start;
       gap: 0.25rem;
       position: relative;
-      padding: 0.25rem 0.75rem;
+      padding: 0.25rem 0;
     }
     .warp-meta__item + .warp-meta__item::before {
       content: "";
       position: absolute;
-      left: -1.15rem;
+      left: -1.25rem;
       top: 12%;
       bottom: 12%;
       width: 1px;
@@ -2227,8 +2308,8 @@ HTML;
 
   <main class="warp-main">
     <section class="warp-hero">
-      <div class="warp-eyebrow"><span class="warp-eyebrow__dot"></span>{$e($copy['eyebrow'])}</div>
-      <h1 class="warp-title"><span class="accent">{$e($copy['accentWord'])}</span> {$e($copy['restHeading'])}</h1>
+      <div class="warp-eyebrow">{$e($copy['eyebrow'])}</div>
+      <h1 class="warp-title">{$e($copy['prefix'])}<span class="accent">{$e($copy['accentWord'])}</span></h1>
       <p class="warp-sub">{$e($copy['subtitle'])}</p>
       <div class="warp-cta">
         <a class="warp-btn warp-btn--primary" href="{$safeHome}">{$e($copy['homeBtn'])}</a>
