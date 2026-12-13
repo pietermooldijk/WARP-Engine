@@ -1814,79 +1814,145 @@ function gs_render_404(?string $requestedPath = null, array $opts = []): string
 
     $brandName = trim((string) ($site['brand']['name'] ?? 'Gamet Studios')) ?: 'Gamet Studios';
     $favicon = is_file($root . '/assets/icons/favicon.png') ? '/assets/icons/favicon.png' : '';
+    $hasCmssUi = is_file($root . '/assets/css/components.css') && is_file($root . '/assets/js/main.js');
 
-    // Intelligente Startseiten-URL (funktioniert sowohl mit /de/ & /en/ als auch Standalone-WARP-Apps)
+    // Intelligente Startseiten- & Kontakt-URL
     $homeUrl = '/';
+    $contactUrl = '';
     if ($lang === 'en' && is_dir($root . '/en')) {
         $homeUrl = '/en/';
-    } elseif ($lang === 'de' && is_dir($root . '/de')) {
-        $homeUrl = '/de/';
+        if (is_file($root . '/en/contact.html')) {
+            $contactUrl = '/en/contact';
+        }
     } elseif (is_dir($root . '/de')) {
         $homeUrl = '/de/';
-    }
-
-    // Optionale Quick-Links aus site.json (maximal 5)
-    $navLinks = [];
-    if (isset($site['nav'][$lang]) && is_array($site['nav'][$lang])) {
-        foreach (array_slice($site['nav'][$lang], 0, 5) as $item) {
-            if (!empty($item['label']) && !empty($item['href'])) {
-                $navLinks[] = [
-                    'label' => (string) $item['label'],
-                    'href'  => (string) $item['href'],
-                ];
-            }
+        if (is_file($root . '/de/kontakt.html')) {
+            $contactUrl = '/de/kontakt';
         }
     }
 
     $copy = $lang === 'en' ? [
-        'title'     => '404 — Page Not Found',
-        'eyebrow'   => GS_ENGINE_CODENAME . ' ENGINE · HTTP 404',
-        'heading'   => 'Page not found.',
-        'subtitle'  => 'The link you entered does not exist or has been moved. Check the URL for typos or jump back to the start.',
-        'pathLabel' => 'Requested path',
-        'copyBtn'   => 'Copy',
-        'copiedBtn' => 'Copied',
-        'homeBtn'   => 'Back to Home',
-        'backBtn'   => 'Go Back',
-        'navTitle'  => 'Quick navigation',
-        'poweredBy' => 'Handled by ' . GS_ENGINE_NAME . ' v' . GS_ENGINE_VERSION,
+        'title'        => '404 — ' . $brandName,
+        'description'  => 'This page does not exist (anymore).',
+        'eyebrow'      => '404',
+        'accentWord'   => 'Not',
+        'restHeading'  => 'found.',
+        'subtitle'     => 'The page you are looking for does not exist (anymore). Use the navigation above or return to the start.',
+        'homeBtn'      => 'Back to start',
+        'secondaryBtn' => $contactUrl !== '' ? 'Write to us' : 'Go back',
+        'metaStatus'   => 'Status',
+        'metaPath'     => 'Path',
+        'metaEngine'   => 'Runtime',
     ] : [
-        'title'     => '404 — Seite nicht gefunden',
-        'eyebrow'   => GS_ENGINE_CODENAME . ' ENGINE · HTTP 404',
-        'heading'   => 'Seite nicht gefunden.',
-        'subtitle'  => 'Der eingegebene Link existiert nicht (mehr) oder wurde verschoben. Prüfe die Adresse auf Tippfehler oder kehre zur Startseite zurück.',
-        'pathLabel' => 'Aufgerufener Pfad',
-        'copyBtn'   => 'Kopieren',
-        'copiedBtn' => 'Kopiert',
-        'homeBtn'   => 'Zur Startseite',
-        'backBtn'   => 'Zurück',
-        'navTitle'  => 'Schnellzugriff',
-        'poweredBy' => 'Bereitgestellt von ' . GS_ENGINE_NAME . ' v' . GS_ENGINE_VERSION,
+        'title'        => '404 — ' . $brandName,
+        'description'  => 'Diese Seite existiert nicht (mehr).',
+        'eyebrow'      => '404',
+        'accentWord'   => 'Nicht',
+        'restHeading'  => 'gefunden.',
+        'subtitle'     => 'Die Seite, die du suchst, gibt es nicht (mehr). Vielleicht findest du sie über die Navigation oben — oder kehre einfach zum Anfang zurück.',
+        'homeBtn'      => 'Zur Startseite',
+        'secondaryBtn' => $contactUrl !== '' ? 'Schreib uns' : 'Zurück',
+        'metaStatus'   => 'Status',
+        'metaPath'     => 'Pfad',
+        'metaEngine'   => 'Runtime',
     ];
 
     $e = static fn (string $s): string => htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 
-    $safeTitle = $e($copy['title'] . ' — ' . $brandName);
+    $safeTitle = $e($copy['title']);
+    $safeDesc = $e($copy['description']);
     $safeBrand = $e($brandName);
     $safePath = $e($path);
     $safeHome = $e($homeUrl);
     $faviconTag = $favicon !== '' ? '<link rel="icon" type="image/png" href="' . $e($favicon) . '" />' : '';
+    $homeJs = json_encode($homeUrl, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 
-    $quickNavHtml = '';
-    if ($navLinks !== []) {
-        $linksMarkup = '';
-        foreach ($navLinks as $lnk) {
-            $linksMarkup .= '<a class="warp-404__chip" href="' . $e($lnk['href']) . '">' . $e($lnk['label']) . '</a>';
-        }
-        $quickNavHtml = '<nav class="warp-404__nav" aria-label="' . $e($copy['navTitle']) . '">'
-            . '<span class="warp-404__nav-label">' . $e($copy['navTitle']) . '</span>'
-            . '<div class="warp-404__chips">' . $linksMarkup . '</div>'
-            . '</nav>';
+    $secondaryCta = $contactUrl !== ''
+        ? '<a class="btn btn--ghost btn--lg" href="' . $e($contactUrl) . '">' . $e($copy['secondaryBtn']) . '</a>'
+        : '<button type="button" class="btn btn--ghost btn--lg" id="warp-404-back">' . $e($copy['secondaryBtn']) . '</button>';
+
+    $backScript = $contactUrl === ''
+        ? "<script>(function(){var b=document.getElementById('warp-404-back');if(!b)return;b.addEventListener('click',function(){if(window.history.length>1){window.history.back();}else{window.location.href={$homeJs};}});})();</script>"
+        : '';
+
+    // Variante A: Volle CMSS-Seite — nutzt das echte <gs-header>, <gs-footer> & echte Design-System
+    if ($hasCmssUi) {
+        return <<<HTML
+<!doctype html>
+<html lang="{$lang}" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>{$safeTitle}</title>
+  <meta name="description" content="{$safeDesc}" />
+  {$faviconTag}
+  <link rel="stylesheet" href="/assets/css/fonts.css" />
+  <link rel="stylesheet" href="/assets/css/tokens.css" />
+  <link rel="stylesheet" href="/assets/css/reset.css" />
+  <link rel="stylesheet" href="/assets/css/base.css" />
+  <link rel="stylesheet" href="/assets/css/utilities.css" />
+  <link rel="stylesheet" href="/assets/css/components.css" />
+  <style>
+    .warp-404-hero {
+      min-height: calc(100svh - 140px);
+      display: flex;
+      align-items: center;
+      padding-block: clamp(4rem, 9vw, 7.5rem);
+    }
+    .warp-404-meta-path {
+      max-width: min(44ch, 78vw);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  </style>
+  <script type="module" src="/assets/js/main.js"></script>
+</head>
+<body>
+  <gs-header></gs-header>
+  <main id="main">
+    <section class="gs-hero warp-404-hero">
+      <div class="gs-hero__inner">
+        <div class="gs-hero__eyebrow"><span class="gs-hero__eyebrow-dot"></span>{$e($copy['eyebrow'])}</div>
+        <h1 class="gs-hero__title"><span class="accent">{$e($copy['accentWord'])}</span> {$e($copy['restHeading'])}</h1>
+        <p class="gs-hero__subtitle">{$e($copy['subtitle'])}</p>
+        <div class="gs-hero__cta-row">
+          <a class="btn btn--primary btn--lg" href="{$safeHome}">{$e($copy['homeBtn'])}</a>
+          {$secondaryCta}
+        </div>
+        <div class="gs-hero__meta" aria-label="404 Details">
+          <div class="gs-hero__meta-item">
+            <span class="gs-hero__meta-value">404</span>
+            <span class="gs-hero__meta-label">{$e($copy['metaStatus'])}</span>
+          </div>
+          <div class="gs-hero__meta-item">
+            <span class="gs-hero__meta-value warp-404-meta-path" title="{$safePath}">{$safePath}</span>
+            <span class="gs-hero__meta-label">{$e($copy['metaPath'])}</span>
+          </div>
+          <div class="gs-hero__meta-item">
+            <span class="gs-hero__meta-value">{$e(GS_ENGINE_CODENAME)}</span>
+            <span class="gs-hero__meta-label">{$e($copy['metaEngine'])}</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <gs-footer></gs-footer>
+  <gs-cookie-banner></gs-cookie-banner>
+  {$backScript}
+</body>
+</html>
+HTML;
     }
 
-    $copiedJs = json_encode($copy['copiedBtn'], JSON_UNESCAPED_UNICODE);
-    $copyJs = json_encode($copy['copyBtn'], JSON_UNESCAPED_UNICODE);
-    $homeJs = json_encode($homeUrl, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    // Variante B: Standalone WARP Engine (ohne CMSS-Komponenten) — derselbe offene Editorial-/Kino-Stil
+    $cssLinks = '';
+    foreach (['fonts.css', 'tokens.css', 'reset.css', 'base.css', 'utilities.css'] as $cssFile) {
+        if (is_file($root . '/assets/css/' . $cssFile)) {
+            $cssLinks .= '<link rel="stylesheet" href="/assets/css/' . $cssFile . '" />' . "\n  ";
+        }
+    }
 
     return <<<HTML
 <!doctype html>
@@ -1896,6 +1962,7 @@ function gs_render_404(?string $requestedPath = null, array $opts = []): string
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="robots" content="noindex, nofollow" />
   <title>{$safeTitle}</title>
+  <meta name="description" content="{$safeDesc}" />
   {$faviconTag}
   <script>
     (function () {
@@ -1907,327 +1974,299 @@ function gs_render_404(?string $requestedPath = null, array $opts = []): string
           document.documentElement.setAttribute('data-theme', 'light');
         }
       } catch (e) {}
+      document.documentElement.classList.add('page-ready');
     })();
   </script>
-  <style>
-    :root, :root[data-theme="dark"] {
-      color-scheme: dark;
+  {$cssLinks}<style>
+    :root {
       --bg: #060607;
       --bg-elev: #0e0e10;
-      --surface: #111114;
-      --surface-hover: #1b1b20;
+      --surface: #111113;
+      --surface-hover: #1b1b1f;
       --fg: #f5f5f6;
       --fg-muted: #a1a1aa;
       --fg-subtle: #71717a;
-      --border: rgba(255, 255, 255, 0.09);
+      --border: rgba(255, 255, 255, 0.08);
       --border-strong: rgba(255, 255, 255, 0.16);
       --accent: #ba52ba;
-      --accent-hover: #a143a1;
-      --accent-rgb: 186, 82, 186;
-      --accent-2-rgb: 45, 205, 255;
-      --grid-color: rgba(255, 255, 255, 0.035);
-      --shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+      --accent-hover: #9d479d;
+      --accent-fg: #ffffff;
+      --accent-rgb: 168, 77, 168;
+      --accent-2: 45, 205, 255;
+      --accent-gold: #e8b64a;
+      --accent-gold-rgb: 232, 182, 74;
+      --gradient-accent: linear-gradient(135deg, #b750b7 0%, #c96ac9 100%);
+      --font-sans: "Inter", "Montserrat", system-ui, -apple-system, sans-serif;
+      --font-display: "Montserrat", "Inter", system-ui, sans-serif;
+      --font-brand: "Parkinsans", "Montserrat", "Inter", system-ui, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", monospace;
     }
     :root[data-theme="light"] {
-      color-scheme: light;
       --bg: #fafaf9;
       --bg-elev: #ffffff;
-      --surface: #f4f4f3;
-      --surface-hover: #e9e9e7;
+      --surface: #ffffff;
+      --surface-hover: #f4f4f3;
       --fg: #0a0a0b;
       --fg-muted: #52525b;
       --fg-subtle: #71717a;
-      --border: rgba(10, 10, 11, 0.09);
+      --border: rgba(10, 10, 11, 0.08);
       --border-strong: rgba(10, 10, 11, 0.16);
-      --accent: #a84da8;
+      --accent: #A84DA8;
       --accent-hover: #8c3b8c;
-      --accent-rgb: 168, 77, 168;
-      --accent-2-rgb: 14, 165, 233;
-      --grid-color: rgba(10, 10, 11, 0.04);
-      --shadow: 0 24px 60px rgba(10, 10, 11, 0.08);
+      --accent-gold: #b8842e;
+      --accent-gold-rgb: 184, 132, 46;
+      --gradient-accent: linear-gradient(135deg, #A84DA8 0%, #ce6dce 100%);
     }
-    *, *::before, *::after { box-sizing: border-box; }
-    html, body {
-      margin: 0;
-      padding: 0;
-      min-height: 100%;
-      background: var(--bg);
-      color: var(--fg);
-      font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      -webkit-font-smoothing: antialiased;
-    }
+    html::before { display: none !important; }
     body {
-      min-height: 100dvh;
+      margin: 0;
+      min-height: 100svh;
       display: flex;
       flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      padding: clamp(1.25rem, 4vw, 2.5rem);
-      position: relative;
-      overflow-x: hidden;
-      background-image:
-        radial-gradient(circle at 18% 14%, rgba(var(--accent-rgb), 0.22), transparent 36%),
-        radial-gradient(circle at 84% 82%, rgba(var(--accent-2-rgb), 0.14), transparent 34%),
-        linear-gradient(to right, var(--grid-color) 1px, transparent 1px),
-        linear-gradient(to bottom, var(--grid-color) 1px, transparent 1px);
-      background-size: 100% 100%, 100% 100%, 42px 42px, 42px 42px;
-    }
-    .warp-404 {
-      width: 100%;
-      max-width: 640px;
-      background: var(--bg-elev);
-      border: 1px solid var(--border);
-      border-radius: 24px;
-      padding: clamp(1.75rem, 4.5vw, 3rem);
-      box-shadow: var(--shadow);
-      position: relative;
-      overflow: hidden;
-    }
-    .warp-404::before {
-      content: "";
-      position: absolute;
-      inset: 0 0 auto 0;
-      height: 2px;
-      background: linear-gradient(90deg, transparent, var(--accent), rgba(var(--accent-2-rgb), 0.85), transparent);
-      opacity: 0.9;
-    }
-    .warp-404__eyebrow {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.5rem;
-      padding: 0.35rem 0.8rem;
-      border-radius: 999px;
-      background: rgba(var(--accent-rgb), 0.12);
-      border: 1px solid rgba(var(--accent-rgb), 0.28);
+      background: radial-gradient(circle at top left, rgba(var(--accent-rgb), 0.16), transparent 22%),
+        radial-gradient(circle at 92% 10%, rgba(var(--accent-2), 0.12), transparent 20%),
+        var(--bg);
       color: var(--fg);
-      font-size: 0.72rem;
-      font-weight: 700;
-      letter-spacing: 0.11em;
-      text-transform: uppercase;
+      font-family: var(--font-sans);
     }
-    .warp-404__dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--accent);
-      box-shadow: 0 0 10px var(--accent);
-    }
-    .warp-404__code {
-      margin: 1rem 0 0.2rem;
-      font-size: clamp(4.2rem, 13vw, 6.8rem);
-      font-weight: 800;
-      line-height: 0.96;
-      letter-spacing: -0.05em;
-      background: linear-gradient(135deg, var(--fg) 30%, var(--accent) 100%);
-      -webkit-background-clip: text;
-      background-clip: text;
-      color: transparent;
-    }
-    .warp-404__title {
-      margin: 0.35rem 0 0.75rem;
-      font-size: clamp(1.45rem, 3.2vw, 2rem);
-      font-weight: 700;
-      letter-spacing: -0.025em;
-      line-height: 1.2;
-    }
-    .warp-404__subtitle {
-      margin: 0 0 1.5rem;
-      color: var(--fg-muted);
-      font-size: 0.98rem;
-      line-height: 1.6;
-    }
-    .warp-404__path-box {
+    .warp-bar {
+      position: relative;
+      z-index: 5;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 0.75rem;
-      padding: 0.7rem 0.9rem;
-      border-radius: 12px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      margin-bottom: 1.65rem;
+      padding: 1.75rem clamp(1.5rem, 5vw, 4.5rem);
     }
-    .warp-404__path-meta {
-      min-width: 0;
-      display: flex;
-      flex-direction: column;
-      gap: 0.18rem;
+    .warp-bar__brand {
+      font-family: var(--font-brand);
+      font-weight: 700;
+      font-size: 1.15rem;
+      letter-spacing: -0.015em;
+      color: var(--fg);
+      text-decoration: none;
     }
-    .warp-404__path-label {
-      font-size: 0.68rem;
-      font-weight: 600;
+    .warp-bar__code {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      letter-spacing: 0.12em;
       text-transform: uppercase;
-      letter-spacing: 0.08em;
       color: var(--fg-subtle);
     }
-    .warp-404__path-val {
-      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.86rem;
-      color: var(--fg);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .warp-404__copy {
-      flex-shrink: 0;
-      appearance: none;
-      border: 1px solid var(--border-strong);
-      background: transparent;
-      color: var(--fg-muted);
-      font-size: 0.76rem;
-      font-weight: 600;
-      padding: 0.38rem 0.7rem;
-      border-radius: 8px;
-      cursor: pointer;
-      transition: background 160ms ease, color 160ms ease, border-color 160ms ease;
-    }
-    .warp-404__copy:hover {
-      background: var(--surface-hover);
-      color: var(--fg);
-    }
-    .warp-404__actions {
+    .warp-main {
+      flex: 1;
       display: flex;
-      flex-wrap: wrap;
-      gap: 0.75rem;
+      align-items: center;
+      justify-content: center;
+      padding: clamp(2.5rem, 6vw, 5rem) clamp(1.25rem, 4vw, 3rem);
+      position: relative;
+      z-index: 5;
+      text-align: center;
     }
-    .warp-404__btn {
+    .warp-hero {
+      max-width: 920px;
+      width: 100%;
+      margin-inline: auto;
+      display: grid;
+      gap: 1.5rem;
+    }
+    .warp-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      justify-self: center;
+      gap: 0.5rem;
+      padding: 0.35rem 0.85rem 0.35rem 0.75rem;
+      border-radius: 4px;
+      background: rgba(0, 0, 0, 0.28);
+      border: 1px dashed rgba(var(--accent-gold-rgb), 0.45);
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--fg);
+      transform: rotate(-1.1deg);
+    }
+    :root[data-theme="light"] .warp-eyebrow {
+      background: rgba(255, 255, 255, 0.6);
+    }
+    .warp-eyebrow__dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent-gold);
+      box-shadow: 0 0 8px 2px rgba(var(--accent-gold-rgb), 0.65);
+    }
+    .warp-title {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: clamp(3.5rem, 7vw, 7.5rem);
+      font-weight: 700;
+      line-height: 0.98;
+      letter-spacing: -0.03em;
+      color: var(--fg);
+    }
+    .warp-title .accent {
+      background: var(--gradient-accent);
+      -webkit-background-clip: text;
+      background-clip: text;
+      -webkit-text-fill-color: transparent;
+      color: transparent;
+    }
+    .warp-sub {
+      margin: 0 auto 0.75rem;
+      max-width: 660px;
+      font-size: clamp(1.05rem, 1.4vw, 1.3rem);
+      line-height: 1.45;
+      color: var(--fg-muted);
+      font-weight: 500;
+    }
+    .warp-cta {
+      display: inline-flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 1rem;
+    }
+    .warp-btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 0.5rem;
-      padding: 0.78rem 1.35rem;
+      padding: 0.95rem 1.85rem;
       border-radius: 999px;
-      font-size: 0.92rem;
+      font-size: 0.96rem;
       font-weight: 600;
       text-decoration: none;
       cursor: pointer;
       border: 1px solid transparent;
-      transition: transform 160ms ease, background 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+      transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background 180ms ease, border-color 180ms ease;
     }
-    .warp-404__btn:active { transform: translateY(1px); }
-    .warp-404__btn--primary {
-      background: linear-gradient(135deg, #b750b7 0%, #c96ac9 100%);
-      color: #ffffff;
-      box-shadow: 0 8px 24px rgba(var(--accent-rgb), 0.32);
+    .warp-btn:hover { transform: translateY(-2px); }
+    .warp-btn--primary {
+      background: var(--accent);
+      color: var(--accent-fg);
     }
-    .warp-404__btn--primary:hover {
-      background: linear-gradient(135deg, #a143a1 0%, #ba52ba 100%);
-      box-shadow: 0 10px 28px rgba(var(--accent-rgb), 0.42);
-    }
-    .warp-404__btn--ghost {
-      background: var(--surface);
+    .warp-btn--primary:hover { background: var(--accent-hover); }
+    .warp-btn--ghost {
+      background: transparent;
       color: var(--fg);
       border-color: var(--border-strong);
     }
-    .warp-404__btn--ghost:hover {
-      background: var(--surface-hover);
+    .warp-btn--ghost:hover { background: var(--surface); }
+    .warp-meta {
+      margin-top: 2.5rem;
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 1.5rem 2.25rem;
     }
-    .warp-404__nav {
-      margin-top: 1.75rem;
-      padding-top: 1.35rem;
-      border-top: 1px solid var(--border);
+    .warp-meta__item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.25rem;
+      position: relative;
+      padding: 0.25rem 0.75rem;
     }
-    .warp-404__nav-label {
-      display: block;
-      font-size: 0.72rem;
-      font-weight: 600;
+    .warp-meta__item + .warp-meta__item::before {
+      content: "";
+      position: absolute;
+      left: -1.15rem;
+      top: 12%;
+      bottom: 12%;
+      width: 1px;
+      background: repeating-linear-gradient(180deg, var(--border-strong) 0 6px, transparent 6px 12px);
+    }
+    .warp-meta__val {
+      font-family: var(--font-mono);
+      font-size: clamp(0.95rem, 1.3vw, 1.15rem);
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      color: var(--fg);
+      max-width: min(36ch, 75vw);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .warp-meta__lbl {
+      font-size: 0.78rem;
+      color: var(--fg-subtle);
       text-transform: uppercase;
       letter-spacing: 0.08em;
-      color: var(--fg-subtle);
-      margin-bottom: 0.65rem;
     }
-    .warp-404__chips {
+    .warp-foot {
+      position: relative;
+      z-index: 5;
+      padding: 1.5rem clamp(1.5rem, 5vw, 4.5rem);
+      border-top: 1px solid var(--border);
       display: flex;
-      flex-wrap: wrap;
-      gap: 0.5rem;
-    }
-    .warp-404__chip {
-      padding: 0.42rem 0.85rem;
-      border-radius: 999px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      color: var(--fg-muted);
-      font-size: 0.82rem;
-      font-weight: 500;
-      text-decoration: none;
-      transition: background 160ms ease, color 160ms ease, border-color 160ms ease;
-    }
-    .warp-404__chip:hover {
-      background: var(--surface-hover);
-      color: var(--fg);
-      border-color: var(--border-strong);
-    }
-    .warp-404__footer {
-      margin-top: 1.4rem;
-      text-align: center;
-      font-size: 0.76rem;
-      color: var(--fg-subtle);
-      display: flex;
-      flex-wrap: wrap;
       align-items: center;
-      justify-content: center;
-      gap: 0.45rem 0.9rem;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      font-size: 0.82rem;
+      color: var(--fg-subtle);
     }
-    .warp-404__footer strong {
-      color: var(--fg-muted);
-      font-weight: 600;
+    .warp-foot::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 3px;
+      background-image: repeating-linear-gradient(90deg, rgba(var(--accent-gold-rgb), 0.5) 0 6px, transparent 6px 16px);
+    }
+    @media (max-width: 720px) {
+      .warp-meta__item + .warp-meta__item::before { display: none; }
     }
   </style>
 </head>
 <body>
-  <main class="warp-404" role="main">
-    <div class="warp-404__eyebrow">
-      <span class="warp-404__dot" aria-hidden="true"></span>
-      {$e($copy['eyebrow'])}
-    </div>
-    <div class="warp-404__code" aria-hidden="true">404</div>
-    <h1 class="warp-404__title">{$e($copy['heading'])}</h1>
-    <p class="warp-404__subtitle">{$e($copy['subtitle'])}</p>
+  <header class="warp-bar">
+    <a class="warp-bar__brand" href="{$safeHome}">{$safeBrand}</a>
+    <span class="warp-bar__code">{$e(GS_ENGINE_CODENAME)} · 404</span>
+  </header>
 
-    <div class="warp-404__path-box">
-      <div class="warp-404__path-meta">
-        <span class="warp-404__path-label">{$e($copy['pathLabel'])}</span>
-        <code class="warp-404__path-val" id="warp-404-path">{$safePath}</code>
+  <main class="warp-main">
+    <section class="warp-hero">
+      <div class="warp-eyebrow"><span class="warp-eyebrow__dot"></span>{$e($copy['eyebrow'])}</div>
+      <h1 class="warp-title"><span class="accent">{$e($copy['accentWord'])}</span> {$e($copy['restHeading'])}</h1>
+      <p class="warp-sub">{$e($copy['subtitle'])}</p>
+      <div class="warp-cta">
+        <a class="warp-btn warp-btn--primary" href="{$safeHome}">{$e($copy['homeBtn'])}</a>
+        <button type="button" class="warp-btn warp-btn--ghost" id="warp-404-back">{$e($copy['secondaryBtn'])}</button>
       </div>
-      <button type="button" class="warp-404__copy" id="warp-404-copy">{$e($copy['copyBtn'])}</button>
-    </div>
-
-    <div class="warp-404__actions">
-      <a class="warp-404__btn warp-404__btn--primary" href="{$safeHome}">{$e($copy['homeBtn'])}</a>
-      <button type="button" class="warp-404__btn warp-404__btn--ghost" id="warp-404-back">{$e($copy['backBtn'])}</button>
-    </div>
-
-    {$quickNavHtml}
+      <div class="warp-meta">
+        <div class="warp-meta__item">
+          <span class="warp-meta__val">404</span>
+          <span class="warp-meta__lbl">{$e($copy['metaStatus'])}</span>
+        </div>
+        <div class="warp-meta__item">
+          <span class="warp-meta__val" title="{$safePath}">{$safePath}</span>
+          <span class="warp-meta__lbl">{$e($copy['metaPath'])}</span>
+        </div>
+        <div class="warp-meta__item">
+          <span class="warp-meta__val">{$e(GS_ENGINE_CODENAME)} v{$e(GS_ENGINE_VERSION)}</span>
+          <span class="warp-meta__lbl">{$e($copy['metaEngine'])}</span>
+        </div>
+      </div>
+    </section>
   </main>
 
-  <footer class="warp-404__footer">
-    <span><strong>{$safeBrand}</strong></span>
-    <span aria-hidden="true">·</span>
-    <span>{$e($copy['poweredBy'])}</span>
+  <footer class="warp-foot">
+    <span>{$safeBrand}</span>
+    <span>{$e(GS_ENGINE_NAME)}</span>
   </footer>
 
   <script>
     (function () {
-      var backBtn = document.getElementById('warp-404-back');
-      if (backBtn) {
-        backBtn.addEventListener('click', function () {
-          if (window.history.length > 1) {
-            window.history.back();
-          } else {
-            window.location.href = {$homeJs};
-          }
-        });
-      }
-      var copyBtn = document.getElementById('warp-404-copy');
-      var pathEl = document.getElementById('warp-404-path');
-      if (copyBtn && pathEl && navigator.clipboard) {
-        copyBtn.addEventListener('click', function () {
-          navigator.clipboard.writeText(pathEl.textContent || '').then(function () {
-            copyBtn.textContent = {$copiedJs};
-            setTimeout(function () { copyBtn.textContent = {$copyJs}; }, 1800);
-          }).catch(function () {});
-        });
-      }
+      var b = document.getElementById('warp-404-back');
+      if (!b) return;
+      b.addEventListener('click', function () {
+        if (window.history.length > 1) {
+          window.history.back();
+        } else {
+          window.location.href = {$homeJs};
+        }
+      });
     })();
   </script>
 </body>
