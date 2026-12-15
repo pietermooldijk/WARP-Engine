@@ -130,6 +130,19 @@ HTML;
         warp_out(json_encode(['queue' => $queue, 'processed' => $processed], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
         exit(0);
 
+    case 'cron':
+        require __DIR__ . '/cron.php';
+        exit(0);
+
+    case 'cron:status':
+        $lastRun = (string) get_setting('gs_cron_last_run', '');
+        $report = json_decode((string) get_setting('gs_cron_report', '{}'), true) ?: [];
+        warp_out(json_encode([
+            'lastRun' => $lastRun !== '' ? $lastRun : null,
+            'tasks'   => $report,
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        exit(0);
+
     case 'jobs:stats':
         $queue = isset($args[1]) && $args[1] !== '' ? (string) $args[1] : null;
         warp_out(json_encode(gs_job_stats($queue), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
@@ -173,6 +186,8 @@ HTML;
         warp_out('  health                          System- & Extension-Check als JSON');
         warp_out('  new-app <slug> [Name]           Neue App unter apps/<slug>/ generieren');
         warp_out('  jobs:run [limit] [queue]        Fällige Background-Jobs ausführen (Cron)');
+        warp_out('  cron [--force] [--task=name]    Zentralen Plesk Cron-Runner ausführen');
+        warp_out('  cron:status                     Letzten Cron-Lauf & Task-Status als JSON anzeigen');
         warp_out('  jobs:stats [queue]              Job-Queue-Statistiken anzeigen');
         warp_out('  jobs:retry [queue]              Fehlgeschlagene Jobs erneut einreihen');
         warp_out('  cache:prune                     Abgelaufene Cache-Einträge entfernen');
