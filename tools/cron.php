@@ -5,7 +5,7 @@
  *
  * Für Plesk -> "Geplante Aufgaben" -> "Ein PHP-Skript ausführen":
  *   Skriptpfad: tools/cron.php   (keine Argumente nötig!)
- *   Zeitplan:   Alle 5 Minuten (*/5 * * * *)
+ *   Zeitplan:   Alle 5 Minuten (Plesk Cron-Stil: 5-Minuten-Intervall)
  *
  * Steuert alle Hintergrundaufgaben eigenständig nach internem Zeitplan:
  *   1. jobs            (alle 5 Min)  — WARP Engine Background-Job-Queue abarbeiten
