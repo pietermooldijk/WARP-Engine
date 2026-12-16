@@ -2422,3 +2422,102 @@ function gs_send_404(?string $requestedPath = null, array $opts = []): never
     echo gs_render_404($path, $opts);
     exit;
 }
+
+// ============================================================================
+// 15. WARP Engine Dynamisches /robots.txt (SEO & GEO für Suchmaschinen & KI)
+// ============================================================================
+
+function gs_render_robots_txt(): string
+{
+    $siteUrl = rtrim(trim((string) get_setting('site_url', defined('SITE_URL') ? SITE_URL : '')), '/');
+    if ($siteUrl === '') {
+        $host = trim((string) ($_SERVER['HTTP_HOST'] ?? ''));
+        if ($host !== '' && !str_contains($host, 'localhost') && !str_contains($host, '127.0.0.1')) {
+            $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+            $siteUrl = $scheme . '://' . $host;
+        }
+    }
+
+    $root = dirname(__DIR__);
+    $lines = [
+        '# ' . GS_ENGINE_NAME . ' v' . GS_ENGINE_VERSION . ' — SEO & GEO Robots Policy',
+        '',
+        'User-agent: *',
+        'Allow: /',
+        'Disallow: /cms/',
+        'Disallow: /admin/',
+        'Disallow: /api/',
+        'Disallow: /storage/',
+        'Disallow: /includes/',
+        'Disallow: /tools/',
+        'Disallow: /control/',
+        '',
+        '# KI-Suchmaschinen & GEO-Crawler ausdrücklich erlauben',
+        'User-agent: GPTBot',
+        'Allow: /',
+        'Disallow: /cms/',
+        'Disallow: /admin/',
+        'Disallow: /api/',
+        '',
+        'User-agent: OAI-SearchBot',
+        'Allow: /',
+        'Disallow: /cms/',
+        'Disallow: /admin/',
+        'Disallow: /api/',
+        '',
+        'User-agent: ChatGPT-User',
+        'Allow: /',
+        '',
+        'User-agent: ClaudeBot',
+        'Allow: /',
+        'Disallow: /cms/',
+        'Disallow: /admin/',
+        'Disallow: /api/',
+        '',
+        'User-agent: PerplexityBot',
+        'Allow: /',
+        'Disallow: /cms/',
+        'Disallow: /admin/',
+        'Disallow: /api/',
+        '',
+        'User-agent: Google-Extended',
+        'Allow: /',
+        'Disallow: /cms/',
+        'Disallow: /admin/',
+        'Disallow: /api/',
+        '',
+        'User-agent: Applebot-Extended',
+        'Allow: /',
+        'Disallow: /cms/',
+        'Disallow: /admin/',
+        'Disallow: /api/',
+    ];
+
+    if ($siteUrl !== '') {
+        $lines[] = '';
+        if (is_file($root . '/sitemap.xml')) {
+            $lines[] = 'Sitemap: ' . $siteUrl . '/sitemap.xml';
+        }
+        if (is_file($root . '/llms.txt')) {
+            $lines[] = '# AI / GEO Knowledge Index: ' . $siteUrl . '/llms.txt';
+        }
+        if (is_file($root . '/llms-full.txt')) {
+            $lines[] = '# AI / GEO Full Context: ' . $siteUrl . '/llms-full.txt';
+        }
+    }
+
+    return implode("\n", $lines) . "\n";
+}
+
+function gs_send_robots_txt(): never
+{
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+    http_response_code(200);
+    header('Content-Type: text/plain; charset=utf-8');
+    header('Cache-Control: public, max-age=3600');
+    header('X-Warp-Engine: ' . GS_ENGINE_CODENAME . '/' . GS_ENGINE_VERSION);
+    echo gs_render_robots_txt();
+    exit;
+}

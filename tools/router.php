@@ -26,6 +26,12 @@ if ($uri !== '/' && file_exists($file) && !is_dir($file)) {
     return false;
 }
 
+// Dynamisches /robots.txt über die WARP Engine (SEO & GEO)
+if (strtolower($uri) === '/robots.txt') {
+    require_once $root . '/includes/engine.php';
+    gs_send_robots_txt();
+}
+
 // Saubere URL ohne .html -> passende .html-Datei ausliefern (z.B. /de/projekte -> de/projekte.html)
 if ($cleanUri !== '' && file_exists($root . $cleanUri . '.html')) {
     readfile($root . $cleanUri . '.html');

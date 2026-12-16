@@ -29,6 +29,10 @@ RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{DOCUMENT_ROOT}/$1.html -f
 RewriteRule ^(.+?)/?$ $1.html [L,QSA]
 
+# 2b) Dynamisches /robots.txt über die WARP Engine (falls keine statische robots.txt existiert)
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteRule ^robots\.txt$ api/app.php?action=warp_robots [L,NC]
+
 # 3) WARP Engine 404-Catch-All: Alle nicht existierenden URLs direkt an die WARP Engine
 #    übergeben, damit Standard-404-Seiten von Hostern zuverlässig umgangen werden
 RewriteCond %{REQUEST_FILENAME} !-f

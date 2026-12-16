@@ -628,6 +628,64 @@ function gs_cron_task_maintenance_window(string $root): array
 }
 
 // ============================================================================
+// Task 8b: SEO & GEO Auto-Sync (sitemap.xml, llms.txt & llms-full.txt, alle 6 Std)
+// ============================================================================
+function gs_cron_task_seo_geo_sync(string $root): array
+{
+    $geminiFile = $root . '/includes/gemini_seo.php';
+    if (!is_file($geminiFile) || !is_dir($root . '/data')) {
+        return ['ok' => true, 'summary' => 'Übersprungen (kein CMSS-Data/gemini_seo.php)'];
+    }
+    require_once $geminiFile;
+
+    $site = is_file($root . '/data/site.json') ? (json_decode((string) @file_get_contents($root . '/data/site.json'), true) ?: []) : [];
+    $layout = is_file($root . '/data/layout.json') ? (json_decode((string) @file_get_contents($root . '/data/layout.json'), true) ?: []) : [];
+    $projDe = is_file($root . '/data/de/projects.json') ? (json_decode((string) @file_get_contents($root . '/data/de/projects.json'), true) ?: []) : [];
+
+    $journalPosts = [];
+    foreach (['de', 'en'] as $lang) {
+        $idxFile = $root . '/data/journal/' . $lang . '/index.json';
+        $idx = is_file($idxFile) ? (json_decode((string) @file_get_contents($idxFile), true) ?: []) : [];
+        foreach (is_array($idx) ? $idx : [] as $slug) {
+            if (!is_string($slug) || $slug === '') {
+                continue;
+            }
+            $md = $root . '/data/journal/' . $lang . '/' . $slug . '.md';
+            if (!is_file($md)) {
+                continue;
+            }
+            $raw = (string) @file_get_contents($md);
+            if (preg_match('/^draft\s*:\s*true\b/mi', $raw)) {
+                continue;
+            }
+            $title = preg_match('/^title\s*:\s*(.+)$/mi', $raw, $m) ? trim($m[1], " \t\r\n\"'") : $slug;
+            $excerpt = preg_match('/^excerpt\s*:\s*(.+)$/mi', $raw, $m) ? trim($m[1], " \t\r\n\"'") : '';
+            $date = preg_match('/^date\s*:\s*(\d{4}-\d{2}-\d{2})/mi', $raw, $m) ? $m[1] : '';
+            $journalPosts[] = [
+                'slug'    => $slug,
+                'lang'    => $lang,
+                'title'   => $title,
+                'excerpt' => $excerpt,
+                'date'    => $date,
+            ];
+        }
+    }
+
+    $parts = [];
+    if (function_exists('gs_generate_llms_txt') && gs_generate_llms_txt($root, $site, $layout, $projDe, $journalPosts)) {
+        $parts[] = 'llms.txt + llms-full.txt';
+    }
+    if (function_exists('gs_generate_sitemap_xml') && gs_generate_sitemap_xml($root)) {
+        $parts[] = 'sitemap.xml';
+    }
+
+    return [
+        'ok'      => true,
+        'summary' => $parts !== [] ? ('Aktualisiert: ' . implode(', ', $parts)) : 'Nichts generiert',
+    ];
+}
+
+// ============================================================================
 // Task 9: IndexNow Auto-Ping bei geänderter sitemap.xml (alle 6 Std)
 // ============================================================================
 function gs_cron_task_indexnow(string $root): array
@@ -1060,6 +1118,7 @@ $schedule = [
     'social_warm'        => ['interval' => 900,    'fn' => static fn (): array => gs_cron_task_social_warm($root)],
     'hub_monitor'        => ['interval' => 900,    'fn' => static fn (): array => gs_cron_task_hub_monitor($root)],
     'hygiene'            => ['interval' => 21600,  'fn' => static fn (): array => gs_cron_task_hygiene($root)],
+    'seo_geo_sync'       => ['interval' => 21600,  'fn' => static fn (): array => gs_cron_task_seo_geo_sync($root)],
     'indexnow'           => ['interval' => 21600,  'fn' => static fn (): array => gs_cron_task_indexnow($root)],
     'backup'             => ['interval' => 86400,  'fn' => static fn (): array => gs_cron_task_backup($root)],
     'digest'             => ['interval' => 86400,  'fn' => static fn (): array => gs_cron_task_digest($root)],

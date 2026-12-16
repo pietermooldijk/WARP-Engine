@@ -290,23 +290,42 @@ function gs_gemini_enrich_workspace(string $root, array $site, array $layout, ar
 }
 
 /**
- * Generiert /llms.txt im Webroot für KI-Suchmaschinen (GEO).
+ * Generiert /llms.txt (kompakter Index) UND /llms-full.txt (vollständiger Wissensdump)
+ * im Webroot für KI-Suchmaschinen (GEO: ChatGPT Search, Perplexity, Claude, Gemini).
  */
 function gs_generate_llms_txt(string $root, array $site, array $layout, array $projectsDe, array $journalPosts): bool
 {
     $brand = (string) ($site['brand']['name'] ?? 'Gamet Studios');
-    $tagline = (string) ($site['brand']['tagline']['de'] ?? '');
+    $taglineDe = (string) ($site['brand']['tagline']['de'] ?? '');
+    $taglineEn = (string) ($site['brand']['tagline']['en'] ?? '');
     $baseUrl = rtrim(get_setting('site_url', defined('SITE_URL') ? SITE_URL : ''), '/');
     $seoGeoPath = $root . '/data/seo-geo.json';
-    $store = is_file($seoGeoPath) ? (json_decode((string) file_get_contents($seoGeoPath), true) ?: []) : [];
+    $store = is_file($seoGeoPath) ? (json_decode((string) @file_get_contents($seoGeoPath), true) ?: []) : [];
+    $membersDe = is_file($root . '/data/de/members.json')
+        ? (json_decode((string) @file_get_contents($root . '/data/de/members.json'), true) ?: [])
+        : [];
+    $email = trim((string) ($site['contact']['email'] ?? ''));
 
+    // --- 1) /llms.txt (strukturierter GEO-Index) ---
     $lines = [
         '# ' . $brand,
         '',
-        '> ' . ($tagline !== '' ? $tagline : 'Offizielle Webseite von ' . $brand),
-        '',
-        '## Seiten',
+        '> ' . ($taglineDe !== '' ? $taglineDe : 'Offizielle Webseite von ' . $brand),
     ];
+    if ($taglineEn !== '') {
+        $lines[] = '> ' . $taglineEn;
+    }
+    if ($baseUrl !== '') {
+        $lines[] = '';
+        $lines[] = '- Vollständiger Kontext: ' . $baseUrl . '/llms-full.txt';
+        $lines[] = '- Sitemap: ' . $baseUrl . '/sitemap.xml';
+    }
+    if ($email !== '') {
+        $lines[] = '- Kontakt: ' . $email;
+    }
+
+    $lines[] = '';
+    $lines[] = '## Seiten';
     foreach (($layout['pages'] ?? []) as $key => $cfg) {
         $p = (string) ($cfg['pathDe'] ?? '');
         if ($p === '') {
@@ -329,6 +348,20 @@ function gs_generate_llms_txt(string $root, array $site, array $layout, array $p
         $lines[] = '- [' . ($proj['title'] ?? $slug) . '](' . $url . ')' . ($g !== '' ? ': ' . $g : '');
     }
 
+    if (!empty($membersDe['items']) && is_array($membersDe['items'])) {
+        $lines[] = '';
+        $lines[] = '## Mitglieder & Team';
+        foreach ($membersDe['items'] as $mem) {
+            if (!is_array($mem) || empty($mem['slug'])) {
+                continue;
+            }
+            $slug = (string) $mem['slug'];
+            $url = ($baseUrl !== '' ? $baseUrl : '') . '/de/mitglieder/' . $slug;
+            $role = trim((string) ($mem['role'] ?? ''));
+            $lines[] = '- [' . ($mem['name'] ?? $slug) . '](' . $url . ')' . ($role !== '' ? ': ' . $role : '');
+        }
+    }
+
     $lines[] = '';
     $lines[] = '## Journal';
     foreach ($journalPosts as $post) {
@@ -342,7 +375,252 @@ function gs_generate_llms_txt(string $root, array $site, array $layout, array $p
         $lines[] = '- [' . ($post['title'] ?? $slug) . '](' . $url . ')' . ($g !== '' ? ': ' . $g : '');
     }
 
-    return @file_put_contents($root . '/llms.txt', implode("\n", $lines) . "\n") !== false;
+    if (!empty($site['footer']['social']) && is_array($site['footer']['social'])) {
+        $lines[] = '';
+        $lines[] = '## Offizielle Kanäle';
+        foreach ($site['footer']['social'] as $soc) {
+            $href = trim((string) ($soc['href'] ?? ''));
+            $lbl = trim((string) ($soc['label'] ?? $soc['platform'] ?? ''));
+            if ($href !== '' && $lbl !== '') {
+                $lines[] = '- ' . $lbl . ': ' . $href;
+            }
+        }
+    }
+
+    $okIndex = @file_put_contents($root . '/llms.txt', implode("\n", $lines) . "\n", LOCK_EX) !== false;
+
+    // --- 2) /llms-full.txt (vollständiger sauberer Markdown-Kontext für LLMs) ---
+    $full = [
+        '# ' . $brand . ' — Vollständiger Wissenskontext (GEO)',
+        '',
+        '> ' . ($taglineDe !== '' ? $taglineDe : 'Offizielle Webseite von ' . $brand),
+    ];
+    if ($taglineEn !== '') {
+        $full[] = '> ' . $taglineEn;
+    }
+    $full[] = '';
+    $full[] = 'Stand: ' . date('Y-m-d') . ($baseUrl !== '' ? ' · URL: ' . $baseUrl : '') . ($email !== '' ? ' · Kontakt: ' . $email : '');
+
+    // Projekte mit Volltext
+    if (!empty($projectsDe['items']) && is_array($projectsDe['items'])) {
+        $full[] = '';
+        $full[] = '---';
+        $full[] = '## Projekte im Detail';
+        foreach ($projectsDe['items'] as $proj) {
+            if (!is_array($proj) || empty($proj['slug'])) {
+                continue;
+            }
+            $slug = (string) $proj['slug'];
+            $url = ($baseUrl !== '' ? $baseUrl : '') . '/de/projekte/' . $slug;
+            $full[] = '';
+            $full[] = '### ' . ($proj['title'] ?? $slug);
+            $full[] = 'URL: ' . $url;
+            if (!empty($proj['status'])) {
+                $full[] = 'Status: ' . (string) $proj['status'];
+            }
+            if (!empty($proj['tagline'])) {
+                $full[] = '';
+                $full[] = (string) $proj['tagline'];
+            }
+            $body = gs_extract_plain_text($proj['description'] ?? ($proj['body'] ?? ($proj['story'] ?? '')));
+            if ($body !== '') {
+                $full[] = '';
+                $full[] = mb_substr($body, 0, 2000);
+            }
+        }
+    }
+
+    // Mitglieder mit Bio
+    if (!empty($membersDe['items']) && is_array($membersDe['items'])) {
+        $full[] = '';
+        $full[] = '---';
+        $full[] = '## Mitglieder & Team';
+        foreach ($membersDe['items'] as $mem) {
+            if (!is_array($mem) || empty($mem['slug'])) {
+                continue;
+            }
+            $full[] = '';
+            $full[] = '### ' . ($mem['name'] ?? $mem['slug']) . (!empty($mem['role']) ? ' — ' . $mem['role'] : '');
+            $bio = gs_extract_plain_text($mem['bio'] ?? ($mem['description'] ?? ''));
+            if ($bio !== '') {
+                $full[] = mb_substr($bio, 0, 1200);
+            }
+        }
+    }
+
+    // Journal-Artikel im Volltext
+    if ($journalPosts !== []) {
+        $full[] = '';
+        $full[] = '---';
+        $full[] = '## Journal-Beiträge (Volltext)';
+        foreach (array_slice($journalPosts, 0, 30) as $post) {
+            if (!is_array($post) || empty($post['slug'])) {
+                continue;
+            }
+            $slug = (string) $post['slug'];
+            $lang = (($post['lang'] ?? 'de') === 'en') ? 'en' : 'de';
+            $mdPath = $root . '/data/journal/' . $lang . '/' . $slug . '.md';
+            $url = ($baseUrl !== '' ? $baseUrl : '') . '/' . $lang . '/journal/' . $slug;
+            $full[] = '';
+            $full[] = '### ' . ($post['title'] ?? $slug) . ' (' . strtoupper($lang) . ')';
+            $full[] = 'URL: ' . $url . (!empty($post['date']) ? ' · Datum: ' . $post['date'] : '');
+            if (is_file($mdPath)) {
+                $rawMd = (string) @file_get_contents($mdPath);
+                $bodyMd = preg_replace('/\A---\r?\n.*?\r?\n---\r?\n/s', '', $rawMd);
+                $full[] = '';
+                $full[] = mb_substr(trim((string) $bodyMd), 0, 3500);
+            } elseif (!empty($post['excerpt'])) {
+                $full[] = '';
+                $full[] = (string) $post['excerpt'];
+            }
+        }
+    }
+
+    // Gesammelte FAQs aus seo-geo.json
+    $faqs = [];
+    foreach ($store as $entry) {
+        if (!empty($entry['faq']) && is_array($entry['faq'])) {
+            foreach ($entry['faq'] as $f) {
+                if (!empty($f['q']) && !empty($f['a'])) {
+                    $faqs[] = $f;
+                }
+            }
+        }
+    }
+    if ($faqs !== []) {
+        $full[] = '';
+        $full[] = '---';
+        $full[] = '## Häufige Fragen (FAQ)';
+        foreach (array_slice($faqs, 0, 25) as $f) {
+            $full[] = '';
+            $full[] = '**' . trim((string) $f['q']) . '**';
+            $full[] = trim((string) $f['a']);
+        }
+    }
+
+    @file_put_contents($root . '/llms-full.txt', implode("\n", $full) . "\n", LOCK_EX);
+    return $okIndex;
+}
+
+/**
+ * Generiert eine vollständige, mehrsprachige sitemap.xml (inkl. hreflang,
+ * aller Seiten, Projekte, Mitglieder und Journal-Beiträge).
+ */
+function gs_generate_sitemap_xml(string $root): bool
+{
+    $baseUrl = rtrim(get_setting('site_url', defined('SITE_URL') ? SITE_URL : ''), '/');
+    if ($baseUrl === '' || !str_starts_with($baseUrl, 'http')) {
+        return false;
+    }
+
+    $today = date('Y-m-d');
+    $entries = []; // each: ['loc' => ..., 'lastmod' => ..., 'priority' => ..., 'alternates' => ['de' => ..., 'en' => ...]]
+
+    $addPair = static function (string $pathDe, string $pathEn, string $lastmod, string $priority) use (&$entries, $baseUrl): void {
+        $locDe = $baseUrl . $pathDe;
+        $locEn = $baseUrl . $pathEn;
+        $alts = ['de' => $locDe, 'en' => $locEn, 'x-default' => $locDe];
+        $entries[$locDe] = ['loc' => $locDe, 'lastmod' => $lastmod, 'priority' => $priority, 'alternates' => $alts];
+        if ($locEn !== $locDe) {
+            $entries[$locEn] = ['loc' => $locEn, 'lastmod' => $lastmod, 'priority' => $priority, 'alternates' => $alts];
+        }
+    };
+
+    // 1) Statische Seiten aus data/layout.json
+    $layout = is_file($root . '/data/layout.json') ? (json_decode((string) @file_get_contents($root . '/data/layout.json'), true) ?: []) : [];
+    foreach (($layout['pages'] ?? []) as $key => $cfg) {
+        $pDe = (string) ($cfg['pathDe'] ?? '');
+        $pEn = (string) ($cfg['pathEn'] ?? $pDe);
+        if ($pDe === '') {
+            continue;
+        }
+        $prio = ($key === 'home') ? '1.0' : '0.8';
+        $addPair($pDe, $pEn, $today, $prio);
+    }
+
+    // 2) Projekte aus data/de/projects.json
+    $projDe = is_file($root . '/data/de/projects.json') ? (json_decode((string) @file_get_contents($root . '/data/de/projects.json'), true) ?: []) : [];
+    foreach (($projDe['items'] ?? []) as $proj) {
+        if (!is_array($proj) || empty($proj['slug'])) {
+            continue;
+        }
+        $slug = rawurlencode((string) $proj['slug']);
+        $addPair('/de/projekte/' . $slug, '/en/projects/' . $slug, $today, '0.7');
+    }
+
+    // 3) Mitglieder aus data/de/members.json
+    $memDe = is_file($root . '/data/de/members.json') ? (json_decode((string) @file_get_contents($root . '/data/de/members.json'), true) ?: []) : [];
+    foreach (($memDe['items'] ?? []) as $mem) {
+        if (!is_array($mem) || empty($mem['slug'])) {
+            continue;
+        }
+        $slug = rawurlencode((string) $mem['slug']);
+        $addPair('/de/mitglieder/' . $slug, '/en/members/' . $slug, $today, '0.6');
+    }
+
+    // 4) Journal-Beiträge (de & en)
+    $journalSlugs = [];
+    foreach (['de', 'en'] as $lang) {
+        $idxFile = $root . '/data/journal/' . $lang . '/index.json';
+        if (!is_file($idxFile)) {
+            continue;
+        }
+        $idx = json_decode((string) @file_get_contents($idxFile), true);
+        if (!is_array($idx)) {
+            continue;
+        }
+        foreach ($idx as $slug) {
+            if (!is_string($slug) || $slug === '') {
+                continue;
+            }
+            $md = $root . '/data/journal/' . $lang . '/' . $slug . '.md';
+            $date = $today;
+            if (is_file($md)) {
+                $raw = (string) @file_get_contents($md);
+                if (preg_match('/^draft\s*:\s*true\b/mi', $raw)) {
+                    continue;
+                }
+                if (preg_match('/^date\s*:\s*(\d{4}-\d{2}-\d{2})/mi', $raw, $dm)) {
+                    $date = $dm[1];
+                }
+            }
+            $journalSlugs[$slug][$lang] = $date;
+        }
+    }
+    foreach ($journalSlugs as $slug => $langs) {
+        $enc = rawurlencode($slug);
+        $d = $langs['de'] ?? ($langs['en'] ?? $today);
+        if (isset($langs['de'], $langs['en'])) {
+            $addPair('/de/journal/' . $enc, '/en/journal/' . $enc, $d, '0.7');
+        } else {
+            $onlyLang = isset($langs['de']) ? 'de' : 'en';
+            $loc = $baseUrl . '/' . $onlyLang . '/journal/' . $enc;
+            $entries[$loc] = ['loc' => $loc, 'lastmod' => $d, 'priority' => '0.7', 'alternates' => []];
+        }
+    }
+
+    if ($entries === []) {
+        return false;
+    }
+
+    $e = static fn (string $s): string => htmlspecialchars($s, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+    $xml = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">',
+    ];
+    foreach ($entries as $item) {
+        $xml[] = '  <url>';
+        $xml[] = '    <loc>' . $e($item['loc']) . '</loc>';
+        $xml[] = '    <lastmod>' . $e($item['lastmod']) . '</lastmod>';
+        $xml[] = '    <priority>' . $e($item['priority']) . '</priority>';
+        foreach ($item['alternates'] as $hl => $href) {
+            $xml[] = '    <xhtml:link rel="alternate" hreflang="' . $e($hl) . '" href="' . $e($href) . '" />';
+        }
+        $xml[] = '  </url>';
+    }
+    $xml[] = '</urlset>';
+
+    return @file_put_contents($root . '/sitemap.xml', implode("\n", $xml) . "\n", LOCK_EX) !== false;
 }
 
 function gs_gemini_json_call(array $payload, int $timeout = 10): ?array

@@ -31,9 +31,9 @@ function gs_verify_integrity(): array
   'includes/telemetry.php' => '84340dbf79218eed75b37d6bbbbc0f19d547755e577bf3b6c04aed4bdc1e9cdf',
   'includes/db.php' => '23a7102c23c96b35ff1f0f8698c7b07191220dea5090db24f290ac94a2fa7e2f',
   'includes/oidc.php' => '5b9e474511363cb3cff0cb426b11c63dab427c8e9ba3bcc149063c29d7bc87fb',
-  'includes/engine.php' => 'e3b3eb6c6233d9e037a77c3d9eadfd816de6167f664b92c93aa29d64b5beaae7',
+  'includes/engine.php' => '037b8c224884751ccc13ff4c7fd9479014e218fa2c3f0ba72fe34acac2c0432d',
   'api/submit.php' => '56c56e0bcce4213e8e72d9cde7c990a91d6df30c4f8246379f7c58be779ea3bf',
-  'api/app.php' => '2359eaa11c4959e2912b01699a73ecf9e4ebfdb389df583a705eb77be87e2205',
+  'api/app.php' => '44ed0f1956bb6e2c70c4972eca13031ca2a01ff55e7ca03be105e61f4fb4ad0b',
   'assets/js/core/engine.js' => 'bfd7177d84c427e0849a600cedc59c3f30fea59ea17f96b741f7ab4a25a65a44',
 );
     $root = dirname(__DIR__);
