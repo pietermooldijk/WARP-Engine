@@ -2355,12 +2355,42 @@ HTML;
 HTML;
 }
 
+function gs_track_404_hit(string $path): void
+{
+    $lower = strtolower($path);
+    // Bot-/Scanner-Müll & statische Assets automatisch herausfiltern
+    if (
+        $path === '/' ||
+        strlen($path) > 220 ||
+        preg_match('#/(wp-login|wp-admin|wp-content|wp-includes|xmlrpc|phpmyadmin|pma|adminer|cgi-bin|vendor|node_modules|\.env|\.git|\.well-known)#i', $lower) ||
+        preg_match('#\.(php|phtml|asp|aspx|jsp|cgi|sql|bak|zip|tar|gz|rar|env|ini|log|png|jpe?g|webp|gif|svg|ico|css|js|map|woff2?|ttf|eot|mp4|webm|mp3)$#i', $lower)
+    ) {
+        return;
+    }
+    try {
+        $key = md5($lower);
+        $existing = gs_store_get('warp_404_hits', $key);
+        $hits = (int) ($existing['data']['hits'] ?? 0) + 1;
+        gs_store_put('warp_404_hits', $key, [
+            'path'     => $path,
+            'hits'     => $hits,
+            'lastSeen' => date('c'),
+        ]);
+    } catch (Throwable) {
+        // 404-Tracking darf niemals die Fehlerseite stören
+    }
+}
+
 function gs_send_404(?string $requestedPath = null, array $opts = []): never
 {
     $path = gs_detect_request_path($requestedPath);
 
     if (empty($opts['skipRedirects'])) {
         gs_check_site_redirects($path);
+    }
+
+    if (empty($opts['skipTracking'])) {
+        gs_track_404_hit($path);
     }
 
     while (ob_get_level() > 0) {

@@ -561,17 +561,498 @@ function gs_cron_task_digest(string $root): array
 }
 
 // ============================================================================
+// Task 8: Geplanter Wartungsmodus (scheduledStart / scheduledEnd, alle 5 Min)
+// ============================================================================
+function gs_cron_task_maintenance_window(string $root): array
+{
+    $siteFile = $root . '/data/site.json';
+    if (!is_file($siteFile)) {
+        return ['ok' => true, 'summary' => 'Kein data/site.json (übersprungen)'];
+    }
+    $site = json_decode((string) @file_get_contents($siteFile), true);
+    if (!is_array($site) || !is_array($site['maintenance'] ?? null)) {
+        return ['ok' => true, 'summary' => 'Kein Wartungsfenster aktiv'];
+    }
+
+    $m = &$site['maintenance'];
+    $startStr = trim((string) ($m['scheduledStart'] ?? ''));
+    $endStr = trim((string) ($m['scheduledEnd'] ?? ''));
+    if ($startStr === '' && $endStr === '') {
+        return ['ok' => true, 'summary' => 'Kein Wartungsfenster geplant'];
+    }
+
+    $now = time();
+    $startTs = $startStr !== '' ? strtotime($startStr) : false;
+    $endTs = $endStr !== '' ? strtotime($endStr) : false;
+    $enabled = !empty($m['enabled']);
+    $action = '';
+
+    if ($endTs !== false && $now >= $endTs) {
+        if ($enabled) {
+            $m['enabled'] = false;
+            $action = 'Wartungsmodus automatisch beendet';
+        }
+        unset($m['scheduledStart'], $m['scheduledEnd']);
+        @file_put_contents($siteFile, json_encode($site, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL, LOCK_EX);
+        if ($action !== '') {
+            gs_audit('cron_maintenance', $action);
+            gs_cron_discord_notify('🟢 **Wartungsmodus automatisch beendet** (Zeitfenster abgelaufen).');
+        }
+        return ['ok' => true, 'summary' => $action !== '' ? $action : 'Abgelaufenes Zeitfenster bereinigt'];
+    }
+
+    if ($startTs !== false && $now >= $startTs && !$enabled) {
+        $m['enabled'] = true;
+        @file_put_contents($siteFile, json_encode($site, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL, LOCK_EX);
+        gs_audit('cron_maintenance', 'Wartungsmodus automatisch aktiviert');
+        gs_cron_discord_notify('🛠️ **Wartungsmodus automatisch gestartet**' . ($endStr !== '' ? " (bis {$endStr})" : '') . '.');
+        return ['ok' => true, 'summary' => 'Wartungsmodus aktiviert'];
+    }
+
+    return ['ok' => true, 'summary' => 'Wartungsfenster noch nicht fällig'];
+}
+
+// ============================================================================
+// Task 9: IndexNow Auto-Ping bei geänderter sitemap.xml (alle 6 Std)
+// ============================================================================
+function gs_cron_task_indexnow(string $root): array
+{
+    if (!gs_flag('cron_indexnow', true)) {
+        return ['ok' => true, 'summary' => 'Deaktiviert per Flag'];
+    }
+    $siteUrl = rtrim(trim((string) get_setting('site_url', defined('SITE_URL') ? SITE_URL : '')), '/');
+    $sitemapFile = $root . '/sitemap.xml';
+    if ($siteUrl === '' || !str_starts_with($siteUrl, 'https://') || str_contains($siteUrl, 'localhost') || !is_file($sitemapFile)) {
+        return ['ok' => true, 'summary' => 'Übersprungen (kein Live-HTTPS oder keine sitemap.xml)'];
+    }
+
+    $xml = (string) @file_get_contents($sitemapFile);
+    $hash = hash('sha256', $xml);
+    if ($hash === (string) get_setting('gs_cron_indexnow_hash', '')) {
+        return ['ok' => true, 'summary' => 'Sitemap unverändert'];
+    }
+
+    if (!preg_match_all('#<loc>\s*(https://[^<\s]+)\s*</loc>#i', $xml, $m) || empty($m[1])) {
+        return ['ok' => true, 'summary' => 'Keine URLs in sitemap.xml'];
+    }
+    $urls = array_values(array_unique(array_slice($m[1], 0, 100)));
+
+    $key = trim((string) get_setting('indexnow_key', ''));
+    if ($key === '' || !preg_match('/^[a-f0-9]{32}$/', $key)) {
+        $key = bin2hex(random_bytes(16));
+        set_setting('indexnow_key', $key);
+    }
+    $keyFile = $root . '/' . $key . '.txt';
+    if (!is_file($keyFile)) {
+        @file_put_contents($keyFile, $key, LOCK_EX);
+    }
+
+    $host = (string) parse_url($siteUrl, PHP_URL_HOST);
+    $res = gs_http('POST', 'https://api.indexnow.org/indexnow', [
+        'json' => [
+            'host'        => $host,
+            'key'         => $key,
+            'keyLocation' => $siteUrl . '/' . $key . '.txt',
+            'urlList'     => $urls,
+        ],
+        'timeout' => 8,
+    ]);
+
+    if (!empty($res['ok']) || in_array((int) ($res['status'] ?? 0), [200, 202], true)) {
+        set_setting('gs_cron_indexnow_hash', $hash);
+        return ['ok' => true, 'summary' => count($urls) . ' URLs an IndexNow gemeldet'];
+    }
+
+    return ['ok' => false, 'summary' => 'IndexNow HTTP ' . (int) ($res['status'] ?? 0)];
+}
+
+// ============================================================================
+// Task 10: SSL-Zertifikat-Wächter im Control Hub (nur Master, alle 24 Std)
+// ============================================================================
+function gs_cron_task_ssl_monitor(string $root): array
+{
+    $hubFile = $root . '/control/hub.php';
+    if (!is_file($hubFile)) {
+        return ['ok' => true, 'summary' => 'Kein Master Control Hub (übersprungen)'];
+    }
+
+    require_once $hubFile;
+    if (!function_exists('hub_list_sites')) {
+        return ['ok' => true, 'summary' => 'Hub-Funktionen nicht verfügbar'];
+    }
+
+    $hosts = [];
+    $ownUrl = trim((string) get_setting('site_url', defined('SITE_URL') ? SITE_URL : ''));
+    if (str_starts_with($ownUrl, 'https://')) {
+        $h = (string) parse_url($ownUrl, PHP_URL_HOST);
+        if ($h !== '' && !str_contains($h, 'localhost') && !str_contains($h, '127.0.0.1')) {
+            $hosts[$h] = true;
+        }
+    }
+    foreach (hub_list_sites() as $s) {
+        if (($s['status'] ?? 'active') === 'disabled') {
+            continue;
+        }
+        $u = trim((string) ($s['url'] ?? ''));
+        if (!str_starts_with($u, 'https://')) {
+            continue;
+        }
+        $h = (string) parse_url($u, PHP_URL_HOST);
+        if ($h !== '' && !str_contains($h, 'localhost') && !str_contains($h, '127.0.0.1')) {
+            $hosts[$h] = true;
+        }
+    }
+
+    $checked = 0;
+    $alerts = [];
+    $now = time();
+
+    foreach (array_keys($hosts) as $host) {
+        $ctx = stream_context_create([
+            'ssl' => [
+                'capture_peer_cert' => true,
+                'verify_peer'       => false,
+                'verify_peer_name'  => false,
+                'SNI_enabled'       => true,
+                'peer_name'         => $host,
+            ],
+        ]);
+        $sock = @stream_socket_client("ssl://{$host}:443", $errno, $errstr, 5, STREAM_CLIENT_CONNECT, $ctx);
+        $checked++;
+        if (!$sock) {
+            $alerts[] = "• **{$host}** — TLS-Verbindung fehlgeschlagen ({$errstr})";
+            continue;
+        }
+        $params = stream_context_get_params($sock);
+        fclose($sock);
+        $cert = $params['options']['ssl']['peer_certificate'] ?? null;
+        $info = $cert ? @openssl_x509_parse($cert) : false;
+        if (!is_array($info) || empty($info['validTo_time_t'])) {
+            $alerts[] = "• **{$host}** — SSL-Zertifikat nicht lesbar";
+            continue;
+        }
+        $daysLeft = (int) floor(((int) $info['validTo_time_t'] - $now) / 86400);
+        if ($daysLeft <= 7) {
+            $alerts[] = "• **{$host}** — läuft in **{$daysLeft} Tagen** ab (" . date('d.m.Y', (int) $info['validTo_time_t']) . ')';
+        }
+    }
+
+    if ($alerts !== []) {
+        gs_cron_discord_notify("🔒 **SSL-Zertifikat-Warnung:**\n" . implode("\n", $alerts), true);
+        gs_log_error('cron-ssl-monitor', 'SSL-Warnungen: ' . implode(' | ', $alerts), [], 'warning');
+    }
+
+    return [
+        'ok'      => true,
+        'summary' => "{$checked} Domains geprüft" . (count($alerts) > 0 ? ', ' . count($alerts) . ' Warnung(en)' : ', alle OK'),
+    ];
+}
+
+// ============================================================================
+// Task 11: Sicherheits- & Webshell-Wächter (alle 24 Std)
+// ============================================================================
+function gs_cron_task_security_scan(string $root): array
+{
+    $alerts = [];
+
+    // 11a) Upload- & Daten-Ordner nach unerwarteten PHP-Skripten durchsuchen
+    $scanDirs = ['assets/images', 'storage', 'data'];
+    $suspicious = [];
+    foreach ($scanDirs as $relDir) {
+        $absDir = $root . '/' . $relDir;
+        if (!is_dir($absDir)) {
+            continue;
+        }
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($absDir, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::LEAVES_ONLY
+        );
+        foreach ($it as $file) {
+            if (!$file->isFile()) {
+                continue;
+            }
+            $rel = ltrim(str_replace('\\', '/', substr($file->getPathname(), strlen($root))), '/');
+            if ($rel === 'storage/index.php') {
+                continue;
+            }
+            if (preg_match('/\.(php\d?|phtml|phar)$/i', $rel)) {
+                $suspicious[] = $rel;
+            }
+        }
+    }
+    if ($suspicious !== []) {
+        $alerts[] = '🛑 **Unerwartete PHP-Dateien in Upload-/Datenordnern:** `' . implode('`, `', array_slice($suspicious, 0, 10)) . '`';
+    }
+
+    // 11b) Eigenes Integritäts-Siegel prüfen
+    $tamper = gs_verify_integrity();
+    if (!empty($tamper['tampered'])) {
+        $alerts[] = '🛑 **Integritäts-Siegel verletzt:** `' . ($tamper['file'] ?? 'core') . '`';
+    }
+
+    // 11c) Auffällige Brute-Force-Aktivität (24h)
+    try {
+        $pdo = get_db();
+        $st = $pdo->prepare('SELECT COUNT(*) FROM login_attempts WHERE attempted_at >= :since');
+        $st->execute([':since' => time() - 86400]);
+        $attempts = (int) $st->fetchColumn();
+        if ($attempts >= 25) {
+            $alerts[] = "⚠️ **Hohe Login-Fehlversuche (24h):** {$attempts} Versuche blockiert.";
+        }
+    } catch (Throwable) {
+    }
+
+    if ($alerts !== []) {
+        gs_cron_discord_notify("🛡️ **Sicherheits-Wächter Alarm:**\n" . implode("\n", $alerts), true);
+        gs_log_error('cron-security-scan', implode(' | ', $alerts), [], 'critical');
+    }
+
+    return [
+        'ok'      => $alerts === [],
+        'summary' => $alerts === [] ? 'Keine Auffälligkeiten' : (count($alerts) . ' Sicherheitswarnung(en)'),
+    ];
+}
+
+// ============================================================================
+// Task 12: Leise Gemini-Nachpflege über Nacht (Alt-Texte & Journal, alle 24 Std)
+// ============================================================================
+function gs_cron_task_gemini_backfill(string $root): array
+{
+    $geminiFile = $root . '/includes/gemini_seo.php';
+    $apiKey = trim((string) get_setting('gemini_api_key', ''));
+    if ($apiKey === '' || !is_file($geminiFile)) {
+        return ['ok' => true, 'summary' => 'Übersprungen (kein Gemini API Key)'];
+    }
+
+    require_once $geminiFile;
+    $altAdded = 0;
+    $postsFilled = 0;
+
+    // 12a) Bis zu 5 Bilder ohne Alt-Text in data/media-meta.json nachpflegen
+    if (function_exists('gs_gemini_image_alt') && is_dir($root . '/assets/images')) {
+        $metaPath = $root . '/data/media-meta.json';
+        $meta = is_file($metaPath) ? (json_decode((string) @file_get_contents($metaPath), true) ?: []) : [];
+        if (!is_array($meta)) {
+            $meta = [];
+        }
+        $metaChanged = false;
+
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($root . '/assets/images', FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::LEAVES_ONLY
+        );
+        foreach ($it as $file) {
+            if ($altAdded >= 5) {
+                break;
+            }
+            if (!$file->isFile()) {
+                continue;
+            }
+            $abs = $file->getPathname();
+            $rel = '/' . ltrim(str_replace('\\', '/', substr($abs, strlen($root))), '/');
+            if (str_contains($rel, '/.trash/') || str_contains($rel, '/og/') || !preg_match('/\.(webp|png|jpe?g)$/i', $rel)) {
+                continue;
+            }
+            if (trim((string) ($meta[$rel]['alt'] ?? '')) !== '') {
+                continue;
+            }
+            $alt = gs_gemini_image_alt($abs, 'de');
+            if (is_string($alt) && trim($alt) !== '') {
+                $meta[$rel] = array_merge($meta[$rel] ?? [], ['alt' => trim($alt)]);
+                $metaChanged = true;
+                $altAdded++;
+            }
+        }
+        if ($metaChanged && is_dir($root . '/data')) {
+            @file_put_contents($metaPath, json_encode($meta, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL, LOCK_EX);
+        }
+    }
+
+    // 12b) Bis zu 3 Journal-Posts ohne excerpt oder category ergänzen
+    if (function_exists('gs_gemini_journal_fill') && is_dir($root . '/data/journal')) {
+        foreach (['de', 'en'] as $lang) {
+            $dir = $root . '/data/journal/' . $lang;
+            if (!is_dir($dir)) {
+                continue;
+            }
+            foreach (glob($dir . '/*.md') ?: [] as $mdPath) {
+                if ($postsFilled >= 3) {
+                    break 2;
+                }
+                $raw = (string) @file_get_contents($mdPath);
+                if (!preg_match('/\A---\r?\n(.*?)\r?\n---\r?\n(.*)$/s', $raw, $m)) {
+                    continue;
+                }
+                $fm = $m[1];
+                $body = trim($m[2]);
+                $hasExcerpt = preg_match('/^excerpt\s*:\s*\S+/mi', $fm) === 1;
+                $hasCat = preg_match('/^category\s*:\s*\S+/mi', $fm) === 1;
+                if ($hasExcerpt && $hasCat) {
+                    continue;
+                }
+                $title = preg_match('/^title\s*:\s*(.+)$/mi', $fm, $tm) ? trim($tm[1], " \t\r\n\"'") : basename($mdPath, '.md');
+                $fill = gs_gemini_journal_fill($title, $body, $lang);
+                if (!is_array($fill)) {
+                    continue;
+                }
+                $newFm = $fm;
+                if (!$hasExcerpt && !empty($fill['excerpt'])) {
+                    $newFm .= "\nexcerpt: " . str_replace(["\r", "\n"], ' ', trim((string) $fill['excerpt']));
+                }
+                if (!$hasCat && !empty($fill['category'])) {
+                    $newFm .= "\ncategory: " . str_replace(["\r", "\n"], ' ', trim((string) $fill['category']));
+                }
+                if ($newFm !== $fm) {
+                    @file_put_contents($mdPath, "---\n" . $newFm . "\n---\n" . $m[2], LOCK_EX);
+                    $postsFilled++;
+                }
+            }
+        }
+    }
+
+    return [
+        'ok'      => true,
+        'summary' => "{$altAdded} Alt-Texte · {$postsFilled} Journal-Posts ergänzt",
+    ];
+}
+
+// ============================================================================
+// Task 13: Broken-Link- & Fehlende-Bilder-Checker (wöchentlich / 7 Tage)
+// ============================================================================
+function gs_cron_task_link_check(string $root): array
+{
+    $dataDir = $root . '/data';
+    if (!is_dir($dataDir)) {
+        return ['ok' => true, 'summary' => 'Kein data/-Ordner (übersprungen)'];
+    }
+
+    $missingAssets = [];
+    $externalUrls = [];
+
+    $it = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($dataDir, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::LEAVES_ONLY
+    );
+    foreach ($it as $file) {
+        if (!$file->isFile() || !preg_match('/\.(json|md)$/i', $file->getFilename())) {
+            continue;
+        }
+        $relSource = ltrim(str_replace('\\', '/', substr($file->getPathname(), strlen($root))), '/');
+        $content = (string) @file_get_contents($file->getPathname());
+
+        // Lokale /assets/images/... Pfade prüfen
+        if (preg_match_all('#/assets/(?:images|icons)/[A-Za-z0-9_./-]+\.(?:png|jpe?g|webp|gif|svg|mp4|webm)#i', $content, $am)) {
+            foreach (array_unique($am[0]) as $assetPath) {
+                if (!is_file($root . $assetPath)) {
+                    $missingAssets[$assetPath] = $relSource;
+                }
+            }
+        }
+
+        // Externe HTTP(S)-Links einsammeln
+        if (preg_match_all('#https?://[A-Za-z0-9._~:/?\#\[\]@!$&\'()*+,;=%-]+#', $content, $um)) {
+            foreach (array_unique($um[0]) as $u) {
+                $clean = rtrim($u, '.,;)"\'');
+                $host = strtolower((string) parse_url($clean, PHP_URL_HOST));
+                if ($host === '' || str_contains($host, 'localhost') || preg_match('/(instagram\.com|x\.com|twitter\.com|tiktok\.com|linkedin\.com|facebook\.com|schema\.org)$/i', $host)) {
+                    continue;
+                }
+                $externalUrls[$clean] = $relSource;
+            }
+        }
+    }
+
+    $brokenLinks = [];
+    foreach (array_slice($externalUrls, 0, 35, true) as $url => $src) {
+        $res = gs_http('HEAD', $url, ['timeout' => 4, 'connectTimeout' => 3]);
+        $code = (int) ($res['status'] ?? 0);
+        if ($code === 405 || $code === 403 || $code === 0) {
+            $res = gs_http('GET', $url, ['timeout' => 4, 'connectTimeout' => 3]);
+            $code = (int) ($res['status'] ?? 0);
+        }
+        if ($code === 404 || $code === 410 || $code >= 500) {
+            $brokenLinks[] = "• `HTTP {$code}` {$url} *(in {$src})*";
+        }
+    }
+
+    $lines = [];
+    foreach (array_slice($missingAssets, 0, 10, true) as $asset => $src) {
+        $lines[] = "• Fehlendes Bild: `{$asset}` *(in {$src})*";
+    }
+    foreach (array_slice($brokenLinks, 0, 10) as $bl) {
+        $lines[] = $bl;
+    }
+
+    if ($lines !== []) {
+        gs_cron_discord_notify("🔗 **Wöchentlicher Link- & Bilder-Check:**\n" . implode("\n", $lines), false);
+    }
+
+    return [
+        'ok'      => true,
+        'summary' => count($missingAssets) . ' fehlende Bilder · ' . count($brokenLinks) . ' tote Links',
+    ];
+}
+
+// ============================================================================
+// Task 14: Wöchentlicher 404-Tracker-Report & Bereinigung (7 Tage)
+// ============================================================================
+function gs_cron_task_notfound_report(): array
+{
+    $all = gs_store_list('warp_404_hits', null, 500);
+    $cutoff = time() - (30 * 86400);
+    $top = [];
+    $pruned = 0;
+
+    foreach ($all as $item) {
+        $d = $item['data'] ?? [];
+        $hits = (int) ($d['hits'] ?? 0);
+        $lastTs = strtotime((string) ($d['lastSeen'] ?? '')) ?: 0;
+        if ($hits <= 1 && $lastTs > 0 && $lastTs < $cutoff) {
+            gs_store_delete('warp_404_hits', (string) $item['key']);
+            $pruned++;
+            continue;
+        }
+        if ($hits >= 2 && !empty($d['path'])) {
+            $top[] = ['path' => (string) $d['path'], 'hits' => $hits];
+        }
+    }
+
+    usort($top, static fn (array $a, array $b): int => $b['hits'] <=> $a['hits']);
+    $topSlice = array_slice($top, 0, 8);
+
+    if ($topSlice !== []) {
+        $lines = array_map(
+            static fn (array $row): string => "• `{$row['path']}` ({$row['hits']}×)",
+            $topSlice
+        );
+        gs_cron_discord_notify("🧭 **Top-404-Pfade (Redirect-Vorschläge fürs CMSS):**\n" . implode("\n", $lines), false);
+    }
+
+    return [
+        'ok'      => true,
+        'summary' => count($topSlice) . ' relevante 404-Pfade · ' . $pruned . ' alte bereinigt',
+    ];
+}
+
+// ============================================================================
 // Orchestrierung & Status-Report speichern
 // ============================================================================
 
 $schedule = [
-    'jobs'            => ['interval' => 240,   'fn' => static fn (): array => gs_cron_task_jobs()],
-    'scheduled_posts' => ['interval' => 240,   'fn' => static fn (): array => gs_cron_task_scheduled_posts($root)],
-    'social_warm'     => ['interval' => 900,   'fn' => static fn (): array => gs_cron_task_social_warm($root)],
-    'hub_monitor'     => ['interval' => 900,   'fn' => static fn (): array => gs_cron_task_hub_monitor($root)],
-    'hygiene'         => ['interval' => 21600, 'fn' => static fn (): array => gs_cron_task_hygiene($root)],
-    'backup'          => ['interval' => 86400, 'fn' => static fn (): array => gs_cron_task_backup($root)],
-    'digest'          => ['interval' => 86400, 'fn' => static fn (): array => gs_cron_task_digest($root)],
+    'jobs'               => ['interval' => 240,    'fn' => static fn (): array => gs_cron_task_jobs()],
+    'scheduled_posts'    => ['interval' => 240,    'fn' => static fn (): array => gs_cron_task_scheduled_posts($root)],
+    'maintenance_window' => ['interval' => 240,    'fn' => static fn (): array => gs_cron_task_maintenance_window($root)],
+    'social_warm'        => ['interval' => 900,    'fn' => static fn (): array => gs_cron_task_social_warm($root)],
+    'hub_monitor'        => ['interval' => 900,    'fn' => static fn (): array => gs_cron_task_hub_monitor($root)],
+    'hygiene'            => ['interval' => 21600,  'fn' => static fn (): array => gs_cron_task_hygiene($root)],
+    'indexnow'           => ['interval' => 21600,  'fn' => static fn (): array => gs_cron_task_indexnow($root)],
+    'backup'             => ['interval' => 86400,  'fn' => static fn (): array => gs_cron_task_backup($root)],
+    'digest'             => ['interval' => 86400,  'fn' => static fn (): array => gs_cron_task_digest($root)],
+    'ssl_monitor'        => ['interval' => 86400,  'fn' => static fn (): array => gs_cron_task_ssl_monitor($root)],
+    'security_scan'      => ['interval' => 86400,  'fn' => static fn (): array => gs_cron_task_security_scan($root)],
+    'gemini_backfill'    => ['interval' => 86400,  'fn' => static fn (): array => gs_cron_task_gemini_backfill($root)],
+    'link_check'         => ['interval' => 604800, 'fn' => static fn (): array => gs_cron_task_link_check($root)],
+    'notfound_report'    => ['interval' => 604800, 'fn' => static fn (): array => gs_cron_task_notfound_report()],
 ];
 
 $existingReport = json_decode((string) get_setting('gs_cron_report', '{}'), true);
