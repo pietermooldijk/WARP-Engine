@@ -584,6 +584,21 @@ function gs_cron_task_maintenance_window(string $root): array
     $now = time();
     $startTs = $startStr !== '' ? strtotime($startStr) : false;
     $endTs = $endStr !== '' ? strtotime($endStr) : false;
+    $maxDurationSec = 15 * 60; // Standard & Sicherheits-Limit: maximal 15 Minuten Downtime
+    $allowExtended = !empty($m['allowExtended']);
+
+    if ($startTs !== false) {
+        if ($endTs === false) {
+            $endTs = $startTs + $maxDurationSec;
+            $endStr = date('c', $endTs);
+            $m['scheduledEnd'] = $endStr;
+        } elseif (!$allowExtended && ($endTs - $startTs) > $maxDurationSec) {
+            $endTs = $startTs + $maxDurationSec;
+            $endStr = date('c', $endTs);
+            $m['scheduledEnd'] = $endStr;
+        }
+    }
+
     $enabled = !empty($m['enabled']);
     $action = '';
 
@@ -592,11 +607,11 @@ function gs_cron_task_maintenance_window(string $root): array
             $m['enabled'] = false;
             $action = 'Wartungsmodus automatisch beendet';
         }
-        unset($m['scheduledStart'], $m['scheduledEnd']);
+        unset($m['scheduledStart'], $m['scheduledEnd'], $m['allowExtended']);
         @file_put_contents($siteFile, json_encode($site, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL, LOCK_EX);
         if ($action !== '') {
             gs_audit('cron_maintenance', $action);
-            gs_cron_discord_notify('🟢 **Wartungsmodus automatisch beendet** (Zeitfenster abgelaufen).');
+            gs_cron_discord_notify('🟢 **Wartungsmodus automatisch beendet** (15-Minuten-Zeitfenster abgelaufen).');
         }
         return ['ok' => true, 'summary' => $action !== '' ? $action : 'Abgelaufenes Zeitfenster bereinigt'];
     }
@@ -604,9 +619,9 @@ function gs_cron_task_maintenance_window(string $root): array
     if ($startTs !== false && $now >= $startTs && !$enabled) {
         $m['enabled'] = true;
         @file_put_contents($siteFile, json_encode($site, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL, LOCK_EX);
-        gs_audit('cron_maintenance', 'Wartungsmodus automatisch aktiviert');
-        gs_cron_discord_notify('🛠️ **Wartungsmodus automatisch gestartet**' . ($endStr !== '' ? " (bis {$endStr})" : '') . '.');
-        return ['ok' => true, 'summary' => 'Wartungsmodus aktiviert'];
+        gs_audit('cron_maintenance', 'Wartungsmodus automatisch aktiviert (max. 15 Min)');
+        gs_cron_discord_notify('🛠️ **Wartungsmodus automatisch gestartet** (endet automatisch um ' . date('H:i', (int) $endTs) . ' Uhr).');
+        return ['ok' => true, 'summary' => 'Wartungsmodus aktiviert (endet ' . date('H:i', (int) $endTs) . ')'];
     }
 
     return ['ok' => true, 'summary' => 'Wartungsfenster noch nicht fällig'];
