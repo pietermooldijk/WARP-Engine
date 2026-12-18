@@ -19,7 +19,106 @@ if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === realpath(__FILE__)) {
 
 require_once __DIR__ . '/engine.php';
 
-define('GS_GEMINI_MODELS', ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.7-flash']);
+define('GS_GEMINI_MODELS', [
+    'gemini-flash-latest',
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-3.5-flash',
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+]);
+
+/**
+ * Ermittelt automatisch funktionierende Gemini-Flash-Modelle für den hinterlegten API-Key
+ * (12h gecacht in SQLite app_cache) und stellt das zuletzt erfolgreiche Modell nach vorn.
+ */
+function gs_gemini_resolve_models(string $apiKey): array
+{
+    $models = [];
+    $preferred = function_exists('gs_cache_get') ? gs_cache_get('gemini_preferred_model', '') : '';
+    if (is_string($preferred) && $preferred !== '') {
+        $models[] = $preferred;
+    }
+
+    $discovered = function_exists('gs_cache_get') ? gs_cache_get('gemini_live_models', null) : null;
+    if (!is_array($discovered)) {
+        $discovered = [];
+        $res = gs_http('GET', 'https://generativelanguage.googleapis.com/v1beta/models?key=' . rawurlencode($apiKey), [
+            'timeout'        => 6,
+            'connectTimeout' => 4,
+        ]);
+        if (!empty($res['ok']) && is_array($res['json']['models'] ?? null)) {
+            $flash = [];
+            foreach ($res['json']['models'] as $m) {
+                $name = (string) ($m['name'] ?? '');
+                $methods = is_array($m['supportedGenerationMethods'] ?? null) ? $m['supportedGenerationMethods'] : [];
+                if (!str_starts_with($name, 'models/') || !in_array('generateContent', $methods, true)) {
+                    continue;
+                }
+                $id = substr($name, 7);
+                // Nur schnelle, günstige Flash-Modelle für Text/Multimodal (keine Audio/TTS/Image-only/Embedding)
+                if (
+                    str_contains($id, 'flash') &&
+                    !preg_match('/(tts|audio|image|live|thinking|robotics|computer-use|exp|001|002)$/i', $id)
+                ) {
+                    $flash[] = $id;
+                }
+            }
+            // Neueste Flash-Modelle (höhere Versionsnummer) bevorzugen, Lite als schnellen Fallback dahinter
+            usort($flash, static function (string $a, string $b): int {
+                $aLite = str_contains($a, 'lite') ? 1 : 0;
+                $bLite = str_contains($b, 'lite') ? 1 : 0;
+                if ($aLite !== $bLite) {
+                    return $aLite <=> $bLite;
+                }
+                return strnatcasecmp($b, $a);
+            });
+            $discovered = array_slice(array_values(array_unique($flash)), 0, 5);
+        }
+        if (function_exists('gs_cache_set')) {
+            gs_cache_set('gemini_live_models', $discovered, $discovered !== [] ? 43200 : 900);
+        }
+    }
+
+    foreach ($discovered as $d) {
+        if (is_string($d) && $d !== '' && !in_array($d, $models, true)) {
+            $models[] = $d;
+        }
+    }
+    foreach (GS_GEMINI_MODELS as $fallback) {
+        if (!in_array($fallback, $models, true)) {
+            $models[] = $fallback;
+        }
+    }
+    return array_slice($models, 0, 6);
+}
+
+/**
+ * Parst JSON aus Gemini-Antworten robust (entfernt ggf. ```json-Codeblöcke).
+ */
+function gs_gemini_decode_json(string $rawText): ?array
+{
+    $clean = trim($rawText);
+    if ($clean === '') {
+        return null;
+    }
+    if (preg_match('/^```(?:json)?\s*(.*?)\s*```$/si', $clean, $m)) {
+        $clean = trim($m[1]);
+    }
+    $decoded = json_decode($clean, true);
+    if (is_array($decoded)) {
+        return $decoded;
+    }
+    $start = strpos($clean, '{');
+    $end = strrpos($clean, '}');
+    if ($start !== false && $end !== false && $end > $start) {
+        $decoded = json_decode(substr($clean, $start, $end - $start + 1), true);
+        if (is_array($decoded)) {
+            return $decoded;
+        }
+    }
+    return null;
+}
 
 /**
  * Ruft Google Gemini 2.5 Flash mit striktem JSON-Schema für SEO + GEO auf.
@@ -99,23 +198,34 @@ PROMPT;
     $usedModel = '';
     $lastErr = 'Unbekannter Gemini-API-Fehler';
 
-    foreach (GS_GEMINI_MODELS as $model) {
+    foreach (gs_gemini_resolve_models($apiKey) as $model) {
         $endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' . $model . ':generateContent?key=' . rawurlencode($apiKey);
-        $res = gs_http('POST', $endpoint, [
-            'json'           => $payload,
-            'timeout'        => 12,
-            'connectTimeout' => 4,
-        ]);
+        $res = null;
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            $res = gs_http('POST', $endpoint, [
+                'json'           => $payload,
+                'timeout'        => 18,
+                'connectTimeout' => 6,
+            ]);
+            $code = (int) ($res['status'] ?? 0);
+            if (!empty($res['ok']) || !in_array($code, [0, 429, 500, 502, 503, 504], true)) {
+                break;
+            }
+            usleep(350000);
+        }
         if (empty($res['ok']) || !is_array($res['json'])) {
             $apiErr = (string) ($res['json']['error']['message'] ?? $res['error'] ?? ('HTTP ' . ($res['status'] ?? 0)));
             $lastErr = $model . ': ' . (trim($apiErr) ?: 'HTTP-Fehler');
             continue;
         }
         $rawText = (string) ($res['json']['candidates'][0]['content']['parts'][0]['text'] ?? '');
-        $candidate = json_decode($rawText, true);
+        $candidate = gs_gemini_decode_json($rawText);
         if (is_array($candidate) && !empty($candidate['seo_title']) && !empty($candidate['meta_description'])) {
             $parsed = $candidate;
             $usedModel = $model;
+            if (function_exists('gs_cache_set')) {
+                gs_cache_set('gemini_preferred_model', $model, 21600);
+            }
             break;
         }
         $lastErr = $model . ': Unvollständiges SEO/GEO-JSON.';
@@ -623,27 +733,38 @@ function gs_generate_sitemap_xml(string $root): bool
     return @file_put_contents($root . '/sitemap.xml', implode("\n", $xml) . "\n", LOCK_EX) !== false;
 }
 
-function gs_gemini_json_call(array $payload, int $timeout = 10): ?array
+function gs_gemini_json_call(array $payload, int $timeout = 20): ?array
 {
     $apiKey = trim(get_setting('gemini_api_key', ''));
     if ($apiKey === '') {
         return null;
     }
     $lastErr = '';
-    foreach (GS_GEMINI_MODELS as $model) {
+    foreach (gs_gemini_resolve_models($apiKey) as $model) {
         $endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' . $model . ':generateContent?key=' . rawurlencode($apiKey);
-        $res = gs_http('POST', $endpoint, [
-            'json'           => $payload,
-            'timeout'        => $timeout,
-            'connectTimeout' => 4,
-        ]);
+        $res = null;
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            $res = gs_http('POST', $endpoint, [
+                'json'           => $payload,
+                'timeout'        => max(8, $timeout),
+                'connectTimeout' => 6,
+            ]);
+            $code = (int) ($res['status'] ?? 0);
+            if (!empty($res['ok']) || !in_array($code, [0, 429, 500, 502, 503, 504], true)) {
+                break;
+            }
+            usleep(350000);
+        }
         if (empty($res['ok']) || !is_array($res['json'])) {
             $lastErr = $model . ': ' . ($res['json']['error']['message'] ?? $res['error'] ?? ('HTTP ' . ($res['status'] ?? 0)));
             continue;
         }
         $rawText = (string) ($res['json']['candidates'][0]['content']['parts'][0]['text'] ?? '');
-        $parsed = json_decode($rawText, true);
+        $parsed = gs_gemini_decode_json($rawText);
         if (is_array($parsed)) {
+            if (function_exists('gs_cache_set')) {
+                gs_cache_set('gemini_preferred_model', $model, 21600);
+            }
             return $parsed;
         }
         $lastErr = $model . ': Ungültiges JSON von Gemini';
@@ -732,20 +853,42 @@ function gs_gemini_journal_fill(string $title, string $content, string $lang = '
 }
 
 /**
- * 3. Leiser EN-Sync für Projekte, deren englische Version noch leer/fehlend ist.
+ * 3. Vollständige EN-Übersetzung für Projekte (title, tagline, tags, status, role, body, summary).
  */
 function gs_gemini_translate_project(array $projDe): ?array
 {
     $title = trim((string) ($projDe['title'] ?? ''));
     $tagline = trim((string) ($projDe['tagline'] ?? ''));
     $summary = trim((string) ($projDe['summary'] ?? ''));
-    if ($title === '' && $summary === '') {
+    $status = trim((string) ($projDe['status'] ?? ''));
+    $role = trim((string) ($projDe['role'] ?? ''));
+    $tags = is_array($projDe['tags'] ?? null)
+        ? array_values(array_filter(array_map(static fn ($t): string => trim((string) $t), $projDe['tags'])))
+        : [];
+    $body = is_array($projDe['body'] ?? null)
+        ? array_values(array_filter(array_map(static fn ($p): string => trim((string) $p), $projDe['body'])))
+        : [];
+
+    if ($title === '' && $tagline === '' && $summary === '' && $body === []) {
         return null;
     }
+
+    $sourceJson = json_encode([
+        'title'   => $title,
+        'tagline' => $tagline,
+        'summary' => $summary,
+        'status'  => $status,
+        'role'    => $role,
+        'tags'    => $tags,
+        'body'    => array_slice($body, 0, 12),
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
     $parsed = gs_gemini_json_call([
         'contents' => [[
             'role'  => 'user',
-            'parts' => [['text' => "Übersetze diese Projekt-Texte stilgetreu und natürlich ins Englische (nichts hinzudichten):\nTitle: {$title}\nTagline: {$tagline}\nSummary: {$summary}"]],
+            'parts' => [[
+                'text' => "Übersetze die folgenden Projekt-Felder stilgetreu, natürlich und präzise vom Deutschen ins Englische. Behalte Markennamen/Eigennamen (z.B. Gamet Studios, Greenforce, Inside26) bei, erfinde nichts hinzu und liefere für jedes leere Feld wieder einen leeren String bzw. ein leeres Array.\n\nJSON:\n{$sourceJson}",
+            ]],
         ]],
         'generationConfig' => [
             'temperature'      => 0.2,
@@ -756,18 +899,32 @@ function gs_gemini_translate_project(array $projDe): ?array
                     'title'   => ['type' => 'STRING'],
                     'tagline' => ['type' => 'STRING'],
                     'summary' => ['type' => 'STRING'],
+                    'status'  => ['type' => 'STRING'],
+                    'role'    => ['type' => 'STRING'],
+                    'tags'    => ['type' => 'ARRAY', 'items' => ['type' => 'STRING']],
+                    'body'    => ['type' => 'ARRAY', 'items' => ['type' => 'STRING']],
                 ],
-                'required' => ['title', 'tagline', 'summary'],
+                'required' => ['title', 'tagline', 'summary', 'status', 'role', 'tags', 'body'],
             ],
         ],
-    ], 10);
-    if (!$parsed || empty($parsed['title'])) {
+    ], 22);
+
+    if (!$parsed || (trim((string) ($parsed['title'] ?? '')) === '' && trim((string) ($parsed['tagline'] ?? '')) === '')) {
         return null;
     }
+
     return [
-        'title'   => trim((string) $parsed['title']),
-        'tagline' => trim((string) ($parsed['tagline'] ?? '')),
-        'summary' => trim((string) ($parsed['summary'] ?? '')),
+        'title'   => trim((string) ($parsed['title'] ?? $title)),
+        'tagline' => trim((string) ($parsed['tagline'] ?? $tagline)),
+        'summary' => trim((string) ($parsed['summary'] ?? $summary)),
+        'status'  => trim((string) ($parsed['status'] ?? $status)),
+        'role'    => trim((string) ($parsed['role'] ?? $role)),
+        'tags'    => is_array($parsed['tags'] ?? null)
+            ? array_values(array_filter(array_map(static fn ($t): string => trim((string) $t), $parsed['tags'])))
+            : $tags,
+        'body'    => is_array($parsed['body'] ?? null)
+            ? array_values(array_filter(array_map(static fn ($p): string => trim((string) $p), $parsed['body'])))
+            : $body,
     ];
 }
 
