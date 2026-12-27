@@ -84,6 +84,7 @@ pub fn build_router(mut state: HttpState, static_root: Option<&Path>) -> Router 
         .route("/api/v1/auth/me", get(v1_me))
         .route("/api/v1/redirects", get(v1_redirects_list).post(v1_redirects_save))
         .route("/api/v1/redirects/404-hits", get(v1_404_hits_list))
+        .route("/api/v1/analytics/summary", get(v1_analytics_summary))
         .route("/api/v1/webhooks", get(v1_webhooks_list).post(v1_webhooks_create))
         .route("/api/v1/audit", get(v1_audit_list))
         .route("/api/v1/jobs/stats", get(v1_jobs_stats))
@@ -306,6 +307,56 @@ async fn v1_redirects_list(State(state): State<HttpState>, headers: HeaderMap) -
     match state.db.store_list("redirects", 500) {
         Ok(items) => json_resp(StatusCode::OK, json!({"ok": true, "items": items})),
         Err(_) => json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({"ok": false, "error": "Fehler beim Laden der Weiterleitungen."})),
+    }
+}
+
+async fn v1_analytics_summary(State(state): State<HttpState>, headers: HeaderMap) -> Response {
+    if resolve_active_user(&headers, &state).is_none() {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({"ok": false, "error": "Nicht angemeldet."}));
+    }
+    match state.db.store_list("warp_analytics", 500) {
+        Ok(items) => {
+            let mut total_views: u64 = 0;
+            let mut by_path: HashMap<String, u64> = HashMap::new();
+            let mut by_day: HashMap<String, u64> = HashMap::new();
+            for rec in items {
+                let views = rec.data.get("views").and_then(|v| v.as_u64()).unwrap_or(0);
+                let path = rec.data.get("path").and_then(|v| v.as_str()).unwrap_or("/").to_string();
+                let day = rec.data.get("day").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                total_views += views;
+                *by_path.entry(path).or_insert(0) += views;
+                if !day.is_empty() {
+                    *by_day.entry(day).or_insert(0) += views;
+                }
+            }
+            let mut top_pages: Vec<Value> = by_path
+                .into_iter()
+                .map(|(path, views)| json!({"path": path, "views": views}))
+                .collect();
+            top_pages.sort_by(|a, b| b["views"].as_u64().cmp(&a["views"].as_u64()));
+            top_pages.truncate(20);
+
+            let mut daily: Vec<Value> = by_day
+                .into_iter()
+                .map(|(day, views)| json!({"day": day, "views": views}))
+                .collect();
+            daily.sort_by(|a, b| a["day"].as_str().cmp(&b["day"].as_str()));
+            if daily.len() > 14 {
+                daily = daily.split_off(daily.len() - 14);
+            }
+
+            json_resp(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "privacy": "cookie-free, zero-ip, dsgvo-konform",
+                    "total_views": total_views,
+                    "top_pages": top_pages,
+                    "daily": daily,
+                }),
+            )
+        }
+        Err(_) => json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({"ok": false, "error": "Analytics nicht lesbar."})),
     }
 }
 

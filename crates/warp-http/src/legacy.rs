@@ -356,6 +356,7 @@ pub async fn serve_static_clean_urls(
     if candidate.is_dir() {
         let idx = candidate.join("index.html");
         if idx.is_file() {
+            record_anonymous_pageview(&state, path);
             return serve_file_bytes(&idx);
         }
     }
@@ -365,6 +366,7 @@ pub async fn serve_static_clean_urls(
         let html_rel = sanitize_rel_path(&format!("{trimmed}.html"));
         let html_path = root.join(html_rel);
         if html_path.is_file() {
+            record_anonymous_pageview(&state, trimmed);
             return serve_file_bytes(&html_path);
         }
     }
@@ -402,6 +404,32 @@ pub async fn serve_static_clean_urls(
     }
 
     (StatusCode::NOT_FOUND, "404 Not Found").into_response()
+}
+
+/// Zählt HTML-Seitenaufrufe vollständig anonym (ohne IP, ohne Cookies, ohne User-Agent — 100 % DSGVO-konform).
+fn record_anonymous_pageview(state: &HttpState, path: &str) {
+    if path.starts_with("/cms") || path.starts_with("/api") || path.starts_with("/assets") {
+        return;
+    }
+    let norm = if path.is_empty() { "/" } else { path };
+    let day = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let key = format!(
+        "{day}_{}",
+        warp_crypto::sha256_hex(norm.as_bytes()).chars().take(12).collect::<String>()
+    );
+    let prev = state
+        .db
+        .store_get("warp_analytics", &key)
+        .ok()
+        .flatten()
+        .and_then(|r| r.data.get("views").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let _ = state.db.store_put(
+        "warp_analytics",
+        &key,
+        &json!({"day": day, "path": norm, "views": prev + 1}),
+        None,
+    );
 }
 
 fn redirect_resp(location: &str, status: StatusCode) -> Response {
