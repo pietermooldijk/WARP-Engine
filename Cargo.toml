@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.0.0-alpha.1"
+version = "3.0.0"
 edition = "2021"
 license = "LicenseRef-GametStudios-SourceAvailable-1.0"
 
