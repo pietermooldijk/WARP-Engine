@@ -438,9 +438,7 @@ function oidc_handle_callback(array $query): string
         $claims = array_merge($claims, $userInfo);
     }
 
-    if (array_key_exists('email_verified', $claims) && $claims['email_verified'] === false) {
-        throw new RuntimeException('Deine E-Mail-Adresse ist in Authentik nicht verifiziert.');
-    }
+    $emailVerified = !array_key_exists('email_verified', $claims) || ($claims['email_verified'] !== false && $claims['email_verified'] !== 'false' && $claims['email_verified'] !== 0);
 
     $email = trim((string) ($claims['email'] ?? ''));
     $name = trim((string) ($claims['name'] ?? $claims['preferred_username'] ?? $email ?: 'Authentik User'));
@@ -450,7 +448,7 @@ function oidc_handle_callback(array $query): string
     if (empty($groups) && is_array($claims['groups'] ?? null)) {
         $groups = $claims['groups'];
     }
-    $role = oidc_map_groups_to_role($groups, $cfg, $email);
+    $role = oidc_map_groups_to_role($groups, $cfg, $email, $emailVerified);
 
     set_setting('gs_bootstrap_locked', '1');
 
@@ -473,7 +471,7 @@ function oidc_handle_callback(array $query): string
     return oidc_sanitize_return((string) ($flow['return_to'] ?? '/cms/'));
 }
 
-function oidc_map_groups_to_role(array $groups, array $cfg, string $email = ''): string
+function oidc_map_groups_to_role(array $groups, array $cfg, string $email = '', bool $emailVerified = true): string
 {
     $normalizedGroups = array_map(fn($g) => strtolower(trim((string) $g)), $groups);
     $hasAdminGroup = ($cfg['admin_group'] ?? '') !== '';
@@ -489,7 +487,10 @@ function oidc_map_groups_to_role(array $groups, array $cfg, string $email = ''):
         throw new RuntimeException('Dein Authentik-Account besitzt keine berechtigte Nordik-Rolle (Admin/Editor).');
     }
 
-    // Zero-Trust Fallback: Wenn keine Authentik-Gruppen eingetragen sind, erhalten NUR explizit in `users` hinterlegte Team-E-Mails ihre zugewiesene Rolle (NIEMALS fremde IdP-Nutzer oder automatischer Admin-Fallback!)
+    // Zero-Trust Fallback: Wenn keine Authentik-Gruppen eingetragen sind, erhalten NUR explizit in `users` hinterlegte Team-E-Mails (mit verifizierter E-Mail) ihre zugewiesene Rolle
+    if (!$emailVerified) {
+        throw new RuntimeException('Zugriff verweigert: Ohne Authentik-Gruppen-Mapping muss deine E-Mail-Adresse in Authentik verifiziert sein.');
+    }
     if ($email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL) && function_exists('get_db')) {
         $st = get_db()->prepare('SELECT role FROM users WHERE LOWER(email) = LOWER(:em) LIMIT 1');
         $st->execute([':em' => $email]);

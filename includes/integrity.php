@@ -30,7 +30,7 @@ function gs_verify_integrity(): array
     $expected = array (
   'includes/telemetry.php' => '84340dbf79218eed75b37d6bbbbc0f19d547755e577bf3b6c04aed4bdc1e9cdf',
   'includes/db.php' => 'f84bb2addca1813c679ab4774112b11b452ee1c41a01fdd88cc4eb711ece21ea',
-  'includes/oidc.php' => 'f75638e0775b1fe5d85f088b387571669ee5e9b129088af103136aae15c6439e',
+  'includes/oidc.php' => '1ce261954ab3355ffae39e26a7ea5e29c4098a0422736d0720b3809bb98289b3',
   'includes/engine.php' => '91a920611cc2b1008697c34d246d9fc3a1f6140d2daf63d6b16354b984e69e88',
   'api/submit.php' => '9044f99a7db0375f38ae5d0b86ae7ce8d1be1393425041d745d7c0c7a71294c7',
   'api/app.php' => '6ba587804ec7f44f4af4da2c5640b63a4767fd9711edcbbd84d2c93af6efac41',
