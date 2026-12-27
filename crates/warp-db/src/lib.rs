@@ -375,6 +375,28 @@ impl WarpDb {
         Ok(())
     }
 
+    /// Verschlüsselt beim Start automatisch alle noch unverschlüsselten Alt-Secrets in `settings` auf `enc:v2:`.
+    pub fn encrypt_plaintext_secrets(&self) -> Result<usize, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        drop(conn);
+
+        let mut upgraded = 0usize;
+        for (k, v) in rows {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && Self::is_sensitive_key(&k) && !is_encrypted_v2(trimmed) {
+                self.set_setting(&k, trimmed)?;
+                upgraded += 1;
+            }
+        }
+        Ok(upgraded)
+    }
+
     // ------------------------------------------------------------------------
     // Queryable Collection Store (`app_records`)
     // ------------------------------------------------------------------------
