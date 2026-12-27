@@ -83,6 +83,7 @@ pub fn build_router(mut state: HttpState, static_root: Option<&Path>) -> Router 
         .route("/api/v1/auth/logout", post(v1_logout))
         .route("/api/v1/auth/me", get(v1_me))
         .route("/api/v1/redirects", get(v1_redirects_list).post(v1_redirects_save))
+        .route("/api/v1/redirects/404-hits", get(v1_404_hits_list))
         .route("/api/v1/webhooks", get(v1_webhooks_list).post(v1_webhooks_create))
         .route("/api/v1/audit", get(v1_audit_list))
         .route("/api/v1/jobs/stats", get(v1_jobs_stats))
@@ -305,6 +306,46 @@ async fn v1_redirects_list(State(state): State<HttpState>, headers: HeaderMap) -
     match state.db.store_list("redirects", 500) {
         Ok(items) => json_resp(StatusCode::OK, json!({"ok": true, "items": items})),
         Err(_) => json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({"ok": false, "error": "Fehler beim Laden der Weiterleitungen."})),
+    }
+}
+
+async fn v1_404_hits_list(State(state): State<HttpState>, headers: HeaderMap) -> Response {
+    if resolve_active_user(&headers, &state).is_none() {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({"ok": false, "error": "Nicht angemeldet."}));
+    }
+    match state.db.store_list("warp_404_hits", 500) {
+        Ok(items) => {
+            let mut counts: HashMap<String, (usize, String)> = HashMap::new();
+            for rec in items {
+                let path = rec
+                    .data
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&rec.key)
+                    .to_string();
+                let at = rec
+                    .data
+                    .get("at")
+                    .or_else(|| rec.data.get("last_at"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&rec.updated_at)
+                    .to_string();
+                let hits = rec.data.get("hits").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                let entry = counts.entry(path).or_insert((0, at.clone()));
+                entry.0 += hits;
+                if at > entry.1 {
+                    entry.1 = at;
+                }
+            }
+            let mut ranked: Vec<Value> = counts
+                .into_iter()
+                .map(|(path, (hits, last_at))| json!({"path": path, "hits": hits, "last_at": last_at}))
+                .collect();
+            ranked.sort_by(|a, b| b["hits"].as_u64().cmp(&a["hits"].as_u64()));
+            ranked.truncate(60);
+            json_resp(StatusCode::OK, json!({"ok": true, "hits": ranked}))
+        }
+        Err(_) => json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({"ok": false, "error": "404-Hits nicht lesbar."})),
     }
 }
 
