@@ -1,0 +1,8 @@
+# CHANGELOG
+
+## v3.0.0-alpha.1 (2026-12-27)
+- **WARP Engine v3 (Rust):** Vollständiger Cargo-Workspace (`warp-crypto`, `warp-db`, `warp-auth`, `warp-core`, `warp-jobs`, `warp-media`, `warp-migrate`, `warp-http`, `warp-cli`).
+- **Sicherheit:** Envelope AEAD (`enc:v2:`), externes 256-Bit `MasterKey`-Management (`ZeroizeOnDrop`), Argon2id + PHP-`$2y$`-Kompatibilität, RFC 6238 TOTP, Ed25519-signierte Core-Updates, Packaging-Security-Gate.
+- **Systemdienste:** Nativer `lettre`-SMTP-Client, OIDC/PKCE (Authentik), Discord- & HMAC-Webhooks, SSE-Event-Stream, Redirect-Engine mit Schleifenerkennung, Magic-Byte-Medien-Engine (WebP/Resize/Thumbnails/EXIF-Strip).
+- **Legacy & Hosting:** `/api/app.php`, `/api/submit.php`, `/api/oidc.php`, Clean-URLs & 403-Security-Guard, PHP 8.1–8.5 Bridge & Web-Installer (`bridge/install.php`), Docker/Systemd/Plesk-Proxy-Configs, GitHub Actions Linux-musl Release-Workflow.
+- **Nordik CMS v2.0:** Eigenständiges `nordik-cms`-Crate & `nordik`-Server-Binary mit Content-Kernschutz, Markdown-Journal, atomaren Snapshots/Restore und neutralem Starter-Paket.

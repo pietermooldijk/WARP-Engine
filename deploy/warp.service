@@ -1,0 +1,19 @@
+[Unit]
+Description=Gamet Studios WARP Engine v3
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/var/www/vhosts/example.com/httpdocs
+ExecStart=/var/www/vhosts/example.com/httpdocs/bin/warp serve --bind 127.0.0.1:8080 --db storage/.ht_warp_vault.sqlite --key storage/.ht_master.key --apps apps --uploads storage/uploads --static .
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/www/vhosts/example.com/httpdocs/storage
+
+[Install]
+WantedBy=multi-user.target

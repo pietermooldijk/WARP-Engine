@@ -1,0 +1,7 @@
+{
+  "slug": "tasks-app",
+  "name": "WARP Tasks (Standalone Beispiel-App)",
+  "version": "1.0.0",
+  "description": "Produktionsnahe Beispiel-App direkt auf der WARP Engine v3 — vollständig ohne Nordik CMS.",
+  "entry": "/apps/tasks-app/"
+}

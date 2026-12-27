@@ -1,0 +1,59 @@
+name: WARP Engine & Nordik CMS — CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run WARP Engine workspace tests
+        working-directory: warp-engine
+        run: cargo test --workspace
+      - name: Run Nordik CMS tests
+        working-directory: nordik-cms
+        run: cargo test
+
+  build-linux-musl:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            pkg_arch: linux-x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build static WARP Engine binary
+        working-directory: warp-engine
+        run: cargo build --release --target ${{ matrix.target }} --bin warp
+      - name: Build static Nordik CMS binary
+        working-directory: nordik-cms
+        run: cargo build --release --target ${{ matrix.target }} --bin nordik
+      - name: Package & Security Gate (Zero Secrets / Zero Hub Files)
+        run: |
+          mkdir -p dist/warp-${{ matrix.pkg_arch }}/{bin,bridge,sdk/js,examples}
+          cp warp-engine/target/${{ matrix.target }}/release/warp dist/warp-${{ matrix.pkg_arch }}/bin/
+          cp nordik-cms/target/${{ matrix.target }}/release/nordik dist/warp-${{ matrix.pkg_arch }}/bin/
+          cp warp-engine/bridge/warp_bridge.php warp-engine/bridge/install.php dist/warp-${{ matrix.pkg_arch }}/bridge/
+          cp warp-engine/sdk/js/engine.js dist/warp-${{ matrix.pkg_arch }}/sdk/js/
+          cp -R warp-engine/examples/tasks-app dist/warp-${{ matrix.pkg_arch }}/examples/
+          LEAKS=$(find dist -name "*.pem" -o -name "*.key" -o -name "*.sqlite" -o -name ".env*" -o -path "*/control/*" | wc -l)
+          test "$LEAKS" -eq 0
+          (cd dist && zip -r warp-nordik-${{ matrix.pkg_arch }}.zip warp-${{ matrix.pkg_arch }} && sha256sum warp-nordik-${{ matrix.pkg_arch }}.zip > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warp-nordik-${{ matrix.pkg_arch }}
+          path: |
+            dist/warp-nordik-${{ matrix.pkg_arch }}.zip
+            dist/SHA256SUMS.txt

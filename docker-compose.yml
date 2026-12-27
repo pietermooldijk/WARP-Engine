@@ -1,0 +1,12 @@
+services:
+  warp:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./storage:/app/storage
+      - ./apps:/app/apps:ro
+      - ./public:/app/public:ro
+    environment:
+      - RUST_LOG=warp=info,tower_http=info

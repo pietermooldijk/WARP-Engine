@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WARP Tasks — Standalone Beispiel-App</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0d0f15; color: #f3f4f6; max-width: 720px; margin: 2.5rem auto; padding: 0 1rem; }
+    .card { background: #161923; border: 1px solid #262b3d; border-radius: 12px; padding: 1.25rem; margin-bottom: 1rem; }
+    input { padding: 0.55rem 0.75rem; border-radius: 8px; border: 1px solid #334155; background: #0f121a; color: #fff; }
+    button { padding: 0.55rem 1rem; border-radius: 8px; border: 0; background: #4f46e5; color: #fff; font-weight: 600; cursor: pointer; }
+    li { display: flex; justify-content: space-between; align-items: center; padding: 0.5rem 0; border-bottom: 1px solid #232838; }
+  </style>
+</head>
+<body>
+  <h1>WARP Tasks (ohne Nordik CMS)</h1>
+  <div id="status" class="card">Verbinde mit WARP Engine…</div>
+  <div id="app" class="card" hidden>
+    <form id="add-form" style="display:flex; gap:0.5rem; margin-bottom:1rem;">
+      <input id="task-title" placeholder="Neue Aufgabe…" required style="flex:1" />
+      <button type="submit">Hinzufügen</button>
+    </form>
+    <ul id="task-list" style="list-style:none; padding:0; margin:0;"></ul>
+  </div>
+
+  <script type="module">
+    import { warp } from '/sdk/js/engine.js';
+
+    const statusEl = document.getElementById('status');
+    const appEl = document.getElementById('app');
+    const listEl = document.getElementById('task-list');
+
+    async function loadTasks() {
+      const res = await warp.store.query('warp_tasks', { sortBy: 'updated_at', sortDir: 'desc' });
+      listEl.innerHTML = res.items.map((item) => `
+        <li>
+          <span>${warp.esc(item.data.title)}</span>
+          <button data-del="${warp.esc(item.key)}" style="background:#dc2626">Löschen</button>
+        </li>
+      `).join('') || '<li>Keine Aufgaben vorhanden.</li>';
+    }
+
+    listEl.addEventListener('click', async (e) => {
+      const key = e.target.getAttribute('data-del');
+      if (!key) return;
+      await warp.store.remove('warp_tasks', key);
+      warp.ui.toast('Gelöscht', 'info');
+      loadTasks();
+    });
+
+    document.getElementById('add-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('task-title');
+      const key = 't_' + Date.now();
+      await warp.store.put('warp_tasks', key, { title: input.value.trim(), done: false });
+      input.value = '';
+      warp.ui.toast('Gespeichert!', 'success');
+      loadTasks();
+    });
+
+    (async () => {
+      const info = await warp.auth();
+      if (!info.user) {
+        statusEl.textContent = `Verbunden mit ${info.engine.name} v${info.engine.version} — bitte zuerst anmelden.`;
+        return;
+      }
+      statusEl.textContent = `Angemeldet als ${info.user.name} (${info.user.role}) — ${info.engine.name} v${info.engine.version}`;
+      appEl.hidden = false;
+      await loadTasks();
+    })();
+  </script>
+</body>
+</html>
