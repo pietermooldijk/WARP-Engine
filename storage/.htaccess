@@ -1,8 +1,14 @@
-# Datenbank + alles hier drin ist nie öffentlich erreichbar.
+# Datenbank, Backups, Snapshots & Laufzeitdaten sind NIEMALS öffentlich erreichbar.
+Options -Indexes -ExecCGI
+
+<IfModule mod_php.c>
+  php_flag engine off
+</IfModule>
+
 <IfModule mod_authz_core.c>
-    Require all denied
+  Require all denied
 </IfModule>
 <IfModule !mod_authz_core.c>
-    Order deny,allow
-    Deny from all
+  Order deny,allow
+  Deny from all
 </IfModule>

@@ -26,11 +26,15 @@ function get_db(): PDO
 
     if (!is_dir(STORAGE_DIR)) {
         mkdir(STORAGE_DIR, 0700, true);
+    } else {
+        @chmod(STORAGE_DIR, 0700);
     }
 
     $pdo = new PDO('sqlite:' . DB_PATH);
-    if (is_file(DB_PATH)) {
-        @chmod(DB_PATH, 0600);
+    foreach ([DB_PATH, DB_PATH . '-wal', DB_PATH . '-shm'] as $dbf) {
+        if (is_file($dbf)) {
+            @chmod($dbf, 0600);
+        }
     }
     $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     $pdo->exec('PRAGMA journal_mode = WAL');
@@ -252,30 +256,46 @@ function set_setting(string $key, string $value): void
 }
 
 /**
- * Prüft, ob von dieser IP in den letzten 15 Minuten weniger als 5 Fehlversuche kamen.
+ * Pseudonymisiert eine IP-Adresse per HMAC-SHA256 für Rate-Limits (DSGVO: keine Klartext-IPs in SQLite).
  */
-function check_login_rate_limit(string $ip): bool
+function gs_hash_ip_for_limit(string $ip): string
+{
+    $salt = get_setting('gs_rate_limit_salt', '');
+    if ($salt === '') {
+        $salt = bin2hex(random_bytes(32));
+        set_setting('gs_rate_limit_salt', $salt);
+    }
+    return substr(hash_hmac('sha256', trim($ip), $salt), 0, 32);
+}
+
+/**
+ * Prüft, ob für diesen Schlüssel (IP oder Ziel-Account) in den letzten 15 Minuten weniger als $maxAttempts Fehlversuche kamen.
+ */
+function check_login_rate_limit(string $ip, int $maxAttempts = 5): bool
 {
     $pdo = get_db();
+    $hashedIp = 'login:' . gs_hash_ip_for_limit($ip);
     $cutoff = time() - 900; // 15 Minuten
     $pdo->prepare('DELETE FROM login_attempts WHERE attempted_at < :cutoff')->execute([':cutoff' => $cutoff]);
     $stmt = $pdo->prepare('SELECT COUNT(*) FROM login_attempts WHERE ip = :ip AND attempted_at >= :cutoff');
-    $stmt->execute([':ip' => $ip, ':cutoff' => $cutoff]);
-    return ((int) $stmt->fetchColumn()) < 5;
+    $stmt->execute([':ip' => $hashedIp, ':cutoff' => $cutoff]);
+    return ((int) $stmt->fetchColumn()) < max(1, $maxAttempts);
 }
 
 function record_failed_login(string $ip): void
 {
     $pdo = get_db();
+    $hashedIp = 'login:' . gs_hash_ip_for_limit($ip);
     $stmt = $pdo->prepare('INSERT INTO login_attempts (ip, attempted_at) VALUES (:ip, :now)');
-    $stmt->execute([':ip' => $ip, ':now' => time()]);
+    $stmt->execute([':ip' => $hashedIp, ':now' => time()]);
 }
 
 function clear_failed_logins(string $ip): void
 {
     $pdo = get_db();
+    $hashedIp = 'login:' . gs_hash_ip_for_limit($ip);
     $stmt = $pdo->prepare('DELETE FROM login_attempts WHERE ip = :ip');
-    $stmt->execute([':ip' => $ip]);
+    $stmt->execute([':ip' => $hashedIp]);
 }
 
 function log_audit(?array $user, string $action, string $summary = ''): void

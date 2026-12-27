@@ -29,11 +29,11 @@ function gs_verify_integrity(): array
 
     $expected = array (
   'includes/telemetry.php' => '84340dbf79218eed75b37d6bbbbc0f19d547755e577bf3b6c04aed4bdc1e9cdf',
-  'includes/db.php' => '23a7102c23c96b35ff1f0f8698c7b07191220dea5090db24f290ac94a2fa7e2f',
-  'includes/oidc.php' => '5b9e474511363cb3cff0cb426b11c63dab427c8e9ba3bcc149063c29d7bc87fb',
-  'includes/engine.php' => '037b8c224884751ccc13ff4c7fd9479014e218fa2c3f0ba72fe34acac2c0432d',
-  'api/submit.php' => '56c56e0bcce4213e8e72d9cde7c990a91d6df30c4f8246379f7c58be779ea3bf',
-  'api/app.php' => '44ed0f1956bb6e2c70c4972eca13031ca2a01ff55e7ca03be105e61f4fb4ad0b',
+  'includes/db.php' => 'f84bb2addca1813c679ab4774112b11b452ee1c41a01fdd88cc4eb711ece21ea',
+  'includes/oidc.php' => 'f75638e0775b1fe5d85f088b387571669ee5e9b129088af103136aae15c6439e',
+  'includes/engine.php' => '91a920611cc2b1008697c34d246d9fc3a1f6140d2daf63d6b16354b984e69e88',
+  'api/submit.php' => '9044f99a7db0375f38ae5d0b86ae7ce8d1be1393425041d745d7c0c7a71294c7',
+  'api/app.php' => '6ba587804ec7f44f4af4da2c5640b63a4767fd9711edcbbd84d2c93af6efac41',
   'assets/js/core/engine.js' => 'bfd7177d84c427e0849a600cedc59c3f30fea59ea17f96b741f7ab4a25a65a44',
 );
     $root = dirname(__DIR__);

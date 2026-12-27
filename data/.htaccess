@@ -1,0 +1,39 @@
+# Strikte Absicherung des /data-Verzeichnisses:
+# Keine Skript-Ausführung, kein Zugriff auf interne Metadaten (media-meta.json, seo-geo.json).
+Options -Indexes -ExecCGI
+
+<IfModule mod_php.c>
+  php_flag engine off
+</IfModule>
+
+RemoveHandler .php .phtml .phar .php3 .php4 .php5 .php7 .php8 .cgi .pl .py .sh .shtml
+RemoveType .php .phtml .phar .php3 .php4 .php5 .php7 .php8 .cgi .pl .py .sh .shtml
+
+# Standardmäßig alles verbieten, danach ausschließlich öffentliche Inhalts-JSONs & Journal-MDs erlauben
+<IfModule mod_authz_core.c>
+  Require all denied
+</IfModule>
+<IfModule !mod_authz_core.c>
+  Order deny,allow
+  Deny from all
+</IfModule>
+
+<FilesMatch "^[a-zA-Z0-9_-]+\.(json|md)$">
+  <IfModule mod_authz_core.c>
+    Require all granted
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Allow from all
+  </IfModule>
+</FilesMatch>
+
+<FilesMatch "^(media-meta|seo-geo)\.json$">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order deny,allow
+    Deny from all
+  </IfModule>
+</FilesMatch>

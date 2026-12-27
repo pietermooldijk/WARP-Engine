@@ -23,6 +23,7 @@ if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === realpath(__FILE__)) {
 
 require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/auth.php';
+require_once __DIR__ . '/oidc.php';
 require_once __DIR__ . '/integrity.php';
 require_once __DIR__ . '/telemetry.php';
 
@@ -66,6 +67,12 @@ function gs_input(): array
 
 function gs_boot_engine(array $opts = []): array
 {
+    if (!headers_sent()) {
+        header('X-Content-Type-Options: nosniff');
+        header('X-Frame-Options: SAMEORIGIN');
+        header('Referrer-Policy: strict-origin-when-cross-origin');
+    }
+
     $tamper = gs_verify_integrity();
     if (!empty($tamper['tampered'])) {
         gs_json([
@@ -95,6 +102,11 @@ function gs_boot_engine(array $opts = []): array
         'pdo'     => $pdo,
         'user'    => $user,
         'csrf'    => csrf_token(),
+        'auth'    => [
+            'oidcReady'  => function_exists('oidc_is_ready') && oidc_is_ready(),
+            'allowLocal' => function_exists('gs_is_local_auth_allowed') ? gs_is_local_auth_allowed() : true,
+            'bootstrap'  => function_exists('gs_is_bootstrap_allowed') ? gs_is_bootstrap_allowed() : false,
+        ],
     ];
 }
 
@@ -193,6 +205,9 @@ function gs_token_create(int $userId, string $name, array $scopes = ['*'], int $
 
 function gs_token_verify(string $plainToken): ?array
 {
+    if (function_exists('gs_is_local_auth_allowed') && !gs_is_local_auth_allowed()) {
+        return null;
+    }
     $pdo = get_db();
     $hash = hash('sha256', trim($plainToken));
     $stmt = $pdo->prepare(
@@ -254,7 +269,8 @@ function gs_rate_limit(string $bucket, int $maxAttempts = 30, int $windowSeconds
 {
     $pdo = get_db();
     $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
-    $key = 'rl:' . preg_replace('/[^a-z0-9_.-]/i', '_', $bucket) . ':' . $ip;
+    $ipHash = function_exists('gs_hash_ip_for_limit') ? gs_hash_ip_for_limit($ip) : hash('sha256', $ip);
+    $key = 'rl:' . preg_replace('/[^a-z0-9_.-]/i', '_', $bucket) . ':' . $ipHash;
     $cutoff = time() - max(1, $windowSeconds);
 
     $pdo->prepare('DELETE FROM login_attempts WHERE ip = :ip AND attempted_at < :cutoff')
@@ -942,44 +958,205 @@ function gs_job_prune(int $olderThanDays = 14): int
 // 7. HTTP Client, Signierte Webhooks & Mail
 // ============================================================================
 
+/**
+ * Prüft, ob eine IPv4/IPv6-Adresse öffentlich routbar ist (SSRF-Schutz gegen localhost, LAN, Link-Local & Cloud-Metadaten).
+ */
+function gs_is_public_ip(string $ip): bool
+{
+    $ip = trim($ip, '[] ');
+    if ($ip === '') {
+        return false;
+    }
+    // IPv4-mapped IPv6 (z. B. ::ffff:127.0.0.1) normalisieren
+    if (preg_match('/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i', $ip, $m)) {
+        $ip = $m[1];
+    }
+    if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+        return false;
+    }
+    // Zusätzlicher Schutz gegen Carrier-Grade NAT (100.64.0.0/10) und Cloud-Metadata (169.254.0.0/16)
+    if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+        $long = ip2long($ip);
+        if ($long !== false) {
+            if (($long & 0xFFC00000) === 0x64400000) { // 100.64.0.0/10
+                return false;
+            }
+            if (($long & 0xFFFF0000) === 0xA9FE0000) { // 169.254.0.0/16
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/**
+ * Validiert eine externe HTTP(S)-URL gegen SSRF und liefert die aufgelöste öffentliche IP für DNS-Pinning zurück.
+ * Gibt ['url' => ..., 'host' => ..., 'port' => ..., 'ip' => ...] oder null bei Verstoß zurück.
+ */
+function gs_validate_external_url(string $url, array $opts = []): ?array
+{
+    $url = trim($url);
+    if ($url === '' || preg_match('/[\r\n\0]/', $url)) {
+        return null;
+    }
+    $parsed = @parse_url($url);
+    if (!is_array($parsed)) {
+        return null;
+    }
+    $scheme = strtolower((string) ($parsed['scheme'] ?? ''));
+    $httpsOnly = (bool) ($opts['httpsOnly'] ?? false);
+    if ($httpsOnly ? ($scheme !== 'https') : !in_array($scheme, ['http', 'https'], true)) {
+        return null;
+    }
+    if (!empty($parsed['user']) || !empty($parsed['pass'])) {
+        return null;
+    }
+    $host = strtolower(trim((string) ($parsed['host'] ?? ''), '[]'));
+    if ($host === '' || in_array($host, ['localhost', 'localhost.localdomain', 'ip6-localhost'], true)
+        || str_ends_with($host, '.local') || str_ends_with($host, '.internal') || str_ends_with($host, '.localhost')) {
+        return null;
+    }
+    $port = isset($parsed['port']) ? (int) $parsed['port'] : ($scheme === 'https' ? 443 : 80);
+    $allowedPorts = $opts['allowedPorts'] ?? [80, 443];
+    if ($allowedPorts !== null && !in_array($port, $allowedPorts, true)) {
+        return null;
+    }
+
+    $ips = [];
+    if (filter_var($host, FILTER_VALIDATE_IP)) {
+        $ips[] = $host;
+    } else {
+        $v4 = @gethostbynamel($host);
+        if (is_array($v4)) {
+            $ips = array_merge($ips, $v4);
+        }
+        if (function_exists('dns_get_record')) {
+            $aaaa = @dns_get_record($host, DNS_AAAA);
+            if (is_array($aaaa)) {
+                foreach ($aaaa as $rec) {
+                    if (!empty($rec['ipv6'])) {
+                        $ips[] = (string) $rec['ipv6'];
+                    }
+                }
+            }
+        }
+    }
+    if ($ips === []) {
+        return null;
+    }
+    foreach ($ips as $ip) {
+        if (!gs_is_public_ip((string) $ip)) {
+            return null;
+        }
+    }
+    return [
+        'url'    => $url,
+        'scheme' => $scheme,
+        'host'   => $host,
+        'port'   => $port,
+        'ip'     => (string) $ips[0],
+    ];
+}
+
 function gs_http(string $method, string $url, array $opts = []): array
 {
     if (!function_exists('curl_init')) {
         return ['ok' => false, 'status' => 0, 'body' => '', 'json' => null, 'error' => 'cURL nicht verfügbar'];
     }
-    $ch = curl_init($url);
-    $headers = $opts['headers'] ?? [];
-    $curlOpts = [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_CUSTOMREQUEST  => strtoupper($method),
-        CURLOPT_TIMEOUT        => (int) ($opts['timeout'] ?? 8),
-        CURLOPT_CONNECTTIMEOUT => (int) ($opts['connectTimeout'] ?? 4),
-        CURLOPT_SSL_VERIFYPEER => true,
-        CURLOPT_SSL_VERIFYHOST => 2,
-    ];
-    if (isset($opts['json'])) {
-        $headers[] = 'Content-Type: application/json';
-        $curlOpts[CURLOPT_POSTFIELDS] = json_encode($opts['json'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-    } elseif (isset($opts['body'])) {
-        $curlOpts[CURLOPT_POSTFIELDS] = $opts['body'];
-    }
-    if ($headers) {
-        $curlOpts[CURLOPT_HTTPHEADER] = $headers;
-    }
-    curl_setopt_array($ch, $curlOpts);
-    $raw = (string) curl_exec($ch);
-    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $err = curl_error($ch);
-    unset($ch);
+    $allowPrivate = !empty($opts['allowPrivate']);
+    $maxRedirects = max(0, min(5, (int) ($opts['maxRedirects'] ?? 3)));
+    $currentUrl = $url;
+    $curMethod = strtoupper($method);
 
-    $decoded = json_decode($raw, true);
-    return [
-        'ok'     => $err === '' && $code >= 200 && $code < 300,
-        'status' => $code,
-        'body'   => $raw,
-        'json'   => is_array($decoded) ? $decoded : null,
-        'error'  => $err,
-    ];
+    for ($hop = 0; $hop <= $maxRedirects; $hop++) {
+        $pinned = null;
+        if (!$allowPrivate) {
+            $pinned = gs_validate_external_url($currentUrl, [
+                'httpsOnly'    => !empty($opts['httpsOnly']),
+                'allowedPorts' => $opts['allowedPorts'] ?? null,
+            ]);
+            if ($pinned === null) {
+                return ['ok' => false, 'status' => 0, 'body' => '', 'json' => null, 'error' => 'URL aus Sicherheitsgründen blockiert (SSRF-Schutz).'];
+            }
+        } elseif (!preg_match('#^https?://#i', $currentUrl)) {
+            return ['ok' => false, 'status' => 0, 'body' => '', 'json' => null, 'error' => 'Nur HTTP/HTTPS erlaubt.'];
+        }
+
+        $ch = curl_init($currentUrl);
+        $rawHeaders = $opts['headers'] ?? [];
+        $headers = [];
+        foreach ($rawHeaders as $hk => $hv) {
+            if (is_int($hk)) {
+                $headers[] = (string) $hv;
+            } else {
+                $headers[] = $hk . ': ' . $hv;
+            }
+        }
+        $redirectTarget = '';
+        $curlOpts = [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CUSTOMREQUEST  => $curMethod,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_TIMEOUT        => (int) ($opts['timeout'] ?? 8),
+            CURLOPT_CONNECTTIMEOUT => (int) ($opts['connectTimeout'] ?? 4),
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_HEADERFUNCTION => static function ($curl, string $hLine) use (&$redirectTarget): int {
+                if (stripos($hLine, 'Location:') === 0) {
+                    $redirectTarget = trim(substr($hLine, 9));
+                }
+                return strlen($hLine);
+            },
+        ];
+        if (defined('CURLOPT_PROTOCOLS')) {
+            $curlOpts[CURLOPT_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
+            $curlOpts[CURLOPT_REDIR_PROTOCOLS] = CURLPROTO_HTTP | CURLPROTO_HTTPS;
+        }
+        if ($pinned !== null && !filter_var($pinned['host'], FILTER_VALIDATE_IP)) {
+            $resolveIp = str_contains($pinned['ip'], ':') ? ('[' . $pinned['ip'] . ']') : $pinned['ip'];
+            $curlOpts[CURLOPT_RESOLVE] = [$pinned['host'] . ':' . $pinned['port'] . ':' . $resolveIp];
+        }
+        if ($hop === 0) {
+            if (isset($opts['json'])) {
+                $headers[] = 'Content-Type: application/json';
+                $curlOpts[CURLOPT_POSTFIELDS] = json_encode($opts['json'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            } elseif (isset($opts['body'])) {
+                $curlOpts[CURLOPT_POSTFIELDS] = $opts['body'];
+            }
+        }
+        if ($headers) {
+            $curlOpts[CURLOPT_HTTPHEADER] = $headers;
+        }
+        curl_setopt_array($ch, $curlOpts);
+        $raw = (string) curl_exec($ch);
+        $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $err = curl_error($ch);
+        unset($ch);
+
+        if (in_array($code, [301, 302, 303, 307, 308], true) && $redirectTarget !== '' && $hop < $maxRedirects) {
+            if (str_starts_with($redirectTarget, '/')) {
+                $p = parse_url($currentUrl);
+                $currentUrl = ($p['scheme'] ?? 'https') . '://' . ($p['host'] ?? '') . (!empty($p['port']) ? ':' . $p['port'] : '') . $redirectTarget;
+            } else {
+                $currentUrl = $redirectTarget;
+            }
+            if (in_array($code, [301, 302, 303], true)) {
+                $curMethod = 'GET';
+            }
+            continue;
+        }
+
+        $decoded = json_decode($raw, true);
+        return [
+            'ok'     => $err === '' && $code >= 200 && $code < 300,
+            'status' => $code,
+            'body'   => $raw,
+            'json'   => is_array($decoded) ? $decoded : null,
+            'error'  => $err,
+        ];
+    }
+
+    return ['ok' => false, 'status' => 0, 'body' => '', 'json' => null, 'error' => 'Zu viele HTTP-Weiterleitungen.'];
 }
 
 function gs_webhook_send(string $url, array $payload, ?string $secret = null): array
@@ -1095,7 +1272,7 @@ function gs_smtp_send(string $to, string $subject, string $htmlBody, string $fro
     }
 
     $encSubj = '=?UTF-8?B?' . base64_encode($subject) . '?=';
-    $msg = "From: Gamet Studios CMSS <{$cleanFrom}>\r\n"
+    $msg = "From: Gamet Studios Nordik <{$cleanFrom}>\r\n"
          . "To: <{$cleanTo}>\r\n"
          . "Subject: {$encSubj}\r\n"
          . "MIME-Version: 1.0\r\n"
@@ -1124,9 +1301,14 @@ function gs_mail(string $to, string $subject, string $htmlBody, array $opts = []
         }
     }
     $defaultFrom = trim((string) get_setting('smtp_from', 'noreply@gametstudios.media')) ?: 'noreply@gametstudios.media';
-    $from = (string) ($opts['from'] ?? $defaultFrom);
+    $fromRaw = str_replace(["\r", "\n", "\0"], '', (string) ($opts['from'] ?? $defaultFrom));
+    $from = filter_var($fromRaw, FILTER_VALIDATE_EMAIL) ?: 'noreply@gametstudios.media';
+    $cleanTo = filter_var(str_replace(["\r", "\n", "\0"], '', $to), FILTER_VALIDATE_EMAIL);
+    if (!$cleanTo) {
+        return false;
+    }
     if (trim((string) get_setting('smtp_host', '')) !== '') {
-        return gs_smtp_send($to, $subject, $htmlBody, $from);
+        return gs_smtp_send($cleanTo, $subject, $htmlBody, $from);
     }
     $headers = [
         'MIME-Version: 1.0',
@@ -1134,10 +1316,13 @@ function gs_mail(string $to, string $subject, string $htmlBody, array $opts = []
         'From: ' . $from,
     ];
     if (!empty($opts['replyTo'])) {
-        $headers[] = 'Reply-To: ' . (string) $opts['replyTo'];
+        $cleanReply = filter_var(str_replace(["\r", "\n", "\0"], '', (string) $opts['replyTo']), FILTER_VALIDATE_EMAIL);
+        if ($cleanReply) {
+            $headers[] = 'Reply-To: ' . $cleanReply;
+        }
     }
-    $encSubj = '=?UTF-8?B?' . base64_encode($subject) . '?=';
-    return @mail($to, $encSubj, $htmlBody, implode("\r\n", $headers));
+    $encSubj = '=?UTF-8?B?' . base64_encode(str_replace(["\r", "\n"], ' ', $subject)) . '?=';
+    return @mail($cleanTo, $encSubj, $htmlBody, implode("\r\n", $headers));
 }
 
 // ============================================================================
@@ -1163,6 +1348,18 @@ function gs_upload_handle(string $field, string $namespace = 'general', array $o
         throw new RuntimeException('Dateityp nicht erlaubt: ' . $mime);
     }
 
+    // Schutz vor PHP-Polyglots & manipulierten Headern
+    $rawCheck = (string) @file_get_contents($file['tmp_name'], false, null, 0, 262144);
+    if (preg_match('/<\?(?:php|=)/i', $rawCheck) || stripos($rawCheck, 'phar://') !== false) {
+        throw new RuntimeException('Datei enthält unzulässigen ausführbaren Code.');
+    }
+    if ($mime === 'application/pdf' && !str_starts_with($rawCheck, '%PDF-')) {
+        throw new RuntimeException('Ungültige PDF-Signatur.');
+    }
+    if (str_starts_with($mime, 'image/') && @getimagesize($file['tmp_name']) === false) {
+        throw new RuntimeException('Ungültige oder beschädigte Bilddatei.');
+    }
+
     $extMap = [
         'image/jpeg'      => 'jpg',
         'image/png'       => 'png',
@@ -1170,7 +1367,10 @@ function gs_upload_handle(string $field, string $namespace = 'general', array $o
         'image/gif'       => 'gif',
         'application/pdf' => 'pdf',
     ];
-    $ext = $extMap[$mime] ?? 'bin';
+    if (!isset($extMap[$mime])) {
+        throw new RuntimeException('Keine sichere Dateiendung für MIME-Typ verfügbar.');
+    }
+    $ext = $extMap[$mime];
     $baseDir = dirname(__DIR__) . '/assets/images/apps/' . $ns;
     if (!is_dir($baseDir)) {
         mkdir($baseDir, 0755, true);
@@ -1181,6 +1381,7 @@ function gs_upload_handle(string $field, string $namespace = 'general', array $o
     if (!move_uploaded_file($file['tmp_name'], $dest)) {
         throw new RuntimeException('Datei konnte nicht gespeichert werden.');
     }
+    @chmod($dest, 0644);
 
     // Optionale WebP-Konvertierung & Skalierung für JPEG/PNG (Standard: aktiv)
     $convertWebp = (bool) ($opts['convertWebp'] ?? true);
@@ -1521,7 +1722,7 @@ function gs_log_error(string $source, string $message, array $ctx = [], string $
             ':src' => substr($source, 0, 80),
             ':msg' => substr($message, 0, 2000),
             ':ctx' => (string) json_encode($ctx, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
-            ':ip'  => (string) ($_SERVER['REMOTE_ADDR'] ?? ''),
+            ':ip'  => function_exists('gs_mask_ip') ? gs_mask_ip((string) ($_SERVER['REMOTE_ADDR'] ?? '')) : '',
             ':ts'  => date('c'),
         ]);
         $pdo->exec('DELETE FROM error_logs WHERE id NOT IN (SELECT id FROM error_logs ORDER BY id DESC LIMIT 250)');
@@ -1622,7 +1823,7 @@ function gs_totp_verify(string $base32Secret, string $code, int $window = 1): bo
     return false;
 }
 
-function gs_totp_uri(string $email, string $secret, string $issuer = 'Gamet Studios CMSS'): string
+function gs_totp_uri(string $email, string $secret, string $issuer = 'Gamet Studios Nordik'): string
 {
     $label = rawurlencode($issuer . ':' . $email);
     return 'otpauth://totp/' . $label . '?secret=' . rawurlencode($secret) . '&issuer=' . rawurlencode($issuer) . '&digits=6&period=30';
@@ -1795,7 +1996,8 @@ function gs_check_site_redirects(string $path): void
         }
         $from = rtrim(trim((string) ($rule['from'] ?? '')), '/') ?: '/';
         $to = trim((string) ($rule['to'] ?? ''));
-        if ($from === $normHere && $to !== '' && $to !== $normHere && !preg_match('/[\r\n]/', $to)) {
+        $safeTarget = (str_starts_with($to, '/') && !str_starts_with($to, '//')) || preg_match('#^https?://#i', $to);
+        if ($from === $normHere && $to !== '' && $to !== $normHere && $safeTarget && !preg_match('/[\r\n\0]/', $to)) {
             $code = ((int) ($rule['status'] ?? 301)) === 302 ? 302 : 301;
             http_response_code($code);
             header('Location: ' . $to, true, $code);

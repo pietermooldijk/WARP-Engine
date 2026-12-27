@@ -1,7 +1,7 @@
 #!/usr/bin/env php
 <?php
 /**
- * Gamet Studios WARP Engine & CMSS — Zentraler Plesk Cron-Runner (tools/cron.php)
+ * Gamet Studios WARP Engine & Nordik — Zentraler Plesk Cron-Runner (tools/cron.php)
  *
  * Für Plesk -> "Geplante Aufgaben" -> "Ein PHP-Skript ausführen":
  *   Skriptpfad: tools/cron.php   (keine Argumente nötig!)
@@ -420,7 +420,9 @@ function gs_cron_task_backup(string $root): array
 {
     $backupDir = STORAGE_DIR . '/backups';
     if (!is_dir($backupDir)) {
-        @mkdir($backupDir, 0750, true);
+        @mkdir($backupDir, 0700, true);
+    } else {
+        @chmod($backupDir, 0700);
     }
     $ht = $backupDir . '/.htaccess';
     if (!is_file($ht)) {
@@ -469,6 +471,13 @@ function gs_cron_task_backup(string $root): array
             $zip->close();
             $parts[] = 'data.zip (' . round(((int) @filesize($dataZip)) / 1024, 1) . ' KB)';
         }
+    }
+
+    if (is_file($dbBackup)) {
+        @chmod($dbBackup, 0600);
+    }
+    if (is_file($dataZip)) {
+        @chmod($dataZip, 0600);
     }
 
     // 14-Tage-Rotation
@@ -634,7 +643,7 @@ function gs_cron_task_seo_geo_sync(string $root): array
 {
     $geminiFile = $root . '/includes/gemini_seo.php';
     if (!is_file($geminiFile) || !is_dir($root . '/data')) {
-        return ['ok' => true, 'summary' => 'Übersprungen (kein CMSS-Data/gemini_seo.php)'];
+        return ['ok' => true, 'summary' => 'Übersprungen (kein Nordik-Data/gemini_seo.php)'];
     }
     require_once $geminiFile;
 
@@ -1098,7 +1107,7 @@ function gs_cron_task_notfound_report(): array
             static fn (array $row): string => "• `{$row['path']}` ({$row['hits']}×)",
             $topSlice
         );
-        gs_cron_discord_notify("🧭 **Top-404-Pfade (Redirect-Vorschläge fürs CMSS):**\n" . implode("\n", $lines), false);
+        gs_cron_discord_notify("🧭 **Top-404-Pfade (Redirect-Vorschläge für Nordik):**\n" . implode("\n", $lines), false);
     }
 
     return [

@@ -10,6 +10,13 @@ if (basename($_SERVER['SCRIPT_FILENAME'] ?? '') === basename(__FILE__)) {
     exit('Forbidden');
 }
 
+@ini_set('display_errors', '0');
+@ini_set('display_startup_errors', '0');
+@ini_set('log_errors', '1');
+if (!headers_sent()) {
+    @header_remove('X-Powered-By');
+}
+
 date_default_timezone_set('Europe/Berlin');
 
 // Fallback-Konstanten (die aktiven Werte liegen in der geschützten SQLite-Tabelle `settings`)

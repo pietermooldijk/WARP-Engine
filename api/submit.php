@@ -1,11 +1,12 @@
 <?php
-require_once __DIR__ . '/../includes/db.php';
+require_once __DIR__ . '/../includes/engine.php';
 require_once __DIR__ . '/../includes/discord.php';
 if (is_file(__DIR__ . '/../includes/gemini_seo.php')) {
     require_once __DIR__ . '/../includes/gemini_seo.php';
 }
 
 header('Content-Type: application/json; charset=utf-8');
+header('X-Content-Type-Options: nosniff');
 
 if ($_SERVER['REQUEST_METHOD'] === 'GET' && ($_GET['action'] ?? '') === 'config') {
     $siteKey = trim(get_setting('turnstile_site_key', ''));
@@ -23,6 +24,18 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     exit;
 }
 
+if (((int) ($_SERVER['CONTENT_LENGTH'] ?? 0)) > 131072) {
+    http_response_code(413);
+    echo json_encode(['ok' => false, 'error' => 'payload_too_large']);
+    exit;
+}
+
+if (!gs_rate_limit('submit_form', 6, 600)) {
+    http_response_code(429);
+    echo json_encode(['ok' => false, 'error' => 'rate_limited']);
+    exit;
+}
+
 // Honeypot — für echte Nutzer:innen unsichtbares Feld (siehe gs-contact-form.js).
 // Bots füllen es oft trotzdem aus. Stiller Erfolg, ohne etwas zu speichern.
 if (!empty($_POST['_hp'])) {
@@ -36,14 +49,26 @@ if (!in_array($formKey, ['contact', 'careers'], true)) {
 }
 
 $fields = [];
+$maxFields = 20;
 foreach ($_POST as $key => $value) {
-    if (in_array($key, ['_form', '_hp', 'consent'], true)) {
+    if (in_array($key, ['_form', '_hp', 'consent', 'cf-turnstile-response'], true)) {
         continue;
     }
-    $fields[$key] = is_string($value) ? trim($value) : $value;
+    if (count($fields) >= $maxFields) {
+        break;
+    }
+    $cleanKey = substr(preg_replace('/[^a-zA-Z0-9_-]/', '_', (string) $key), 0, 64);
+    if ($cleanKey === '') {
+        continue;
+    }
+    if (is_string($value)) {
+        $fields[$cleanKey] = mb_substr(trim($value), 0, 8000);
+    } elseif (is_scalar($value)) {
+        $fields[$cleanKey] = mb_substr((string) $value, 0, 8000);
+    }
 }
 
-if (empty($fields['name']) || empty($fields['email'])) {
+if (empty($fields['name']) || empty($fields['email']) || !filter_var((string) $fields['email'], FILTER_VALIDATE_EMAIL)) {
     http_response_code(422);
     echo json_encode(['ok' => false, 'error' => 'missing_fields']);
     exit;

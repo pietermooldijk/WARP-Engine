@@ -300,6 +300,9 @@ function cms_dsgvo_apply_retention(bool $force = false): int
 function cms_load_active_sessions(array $user): array
 {
     global $pdo;
+    if (function_exists('gs_prune_dead_sessions')) {
+        gs_prune_dead_sessions($pdo);
+    }
     $curSid = session_id();
     if (is_admin()) {
         $rows = $pdo->query('SELECT id, session_id, user_id, user_email, user_name, ip, user_agent, created_at, last_seen FROM user_sessions WHERE revoked_at IS NULL ORDER BY last_seen DESC LIMIT 50')->fetchAll(PDO::FETCH_ASSOC);
@@ -460,12 +463,180 @@ function cms_snapshot_files(): array
     ];
 }
 
+function cms_is_excluded_export_path(string $relPath): bool
+{
+    $rel = str_replace('\\', '/', $relPath);
+    $base = basename($rel);
+    if ($base === '' || $base === '.DS_Store' || str_starts_with($base, '.env')) {
+        return true;
+    }
+    if (stripos($rel, 'conflicted copy') !== false) {
+        return true;
+    }
+    if (str_starts_with($rel, 'control/')) {
+        return true;
+    }
+    if (preg_match('/\.(bak|old|backup|orig|swp|log|lock)$/i', $base)) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Prüft Binärdateien auf eingebettete PHP-/Phar-Payloads (auch am Ende großer Dateien / Polyglots).
+ */
+function cms_file_contains_executable_payload(string $filePath): bool
+{
+    $fp = @fopen($filePath, 'rb');
+    if (!$fp) {
+        return true;
+    }
+    $tail = '';
+    while (!feof($fp)) {
+        $chunk = (string) fread($fp, 262144);
+        if ($chunk === '') {
+            break;
+        }
+        $buf = $tail . $chunk;
+        if (preg_match('/<\?(?:php|=)/i', $buf) || stripos($buf, 'phar://') !== false) {
+            fclose($fp);
+            return true;
+        }
+        $tail = substr($chunk, -64);
+    }
+    fclose($fp);
+    return false;
+}
+
+/**
+ * Bereinigt SVG-Dateien strikt gegen Stored-XSS, XXE und externe Skript-/Event-Injektionen.
+ */
+function cms_sanitize_svg_file(string $filePath): bool
+{
+    $size = (int) @filesize($filePath);
+    if ($size <= 0 || $size > 4 * 1024 * 1024) {
+        return false;
+    }
+    $raw = (string) @file_get_contents($filePath);
+    if ($raw === '' || preg_match('/<!ENTITY|<!DOCTYPE|<\?(?:php|=)/i', $raw)) {
+        return false;
+    }
+    $prev = libxml_use_internal_errors(true);
+    $dom = new DOMDocument();
+    $loaded = $dom->loadXML($raw, LIBXML_NONET | LIBXML_NOENT | LIBXML_COMPACT);
+    libxml_clear_errors();
+    libxml_use_internal_errors($prev);
+
+    if (!$loaded || !$dom->documentElement || strtolower($dom->documentElement->localName ?? '') !== 'svg') {
+        return false;
+    }
+
+    $blockedTags = ['script', 'foreignobject', 'iframe', 'object', 'embed', 'applet', 'meta', 'base', 'link', 'audio', 'video'];
+    $xpath = new DOMXPath($dom);
+    foreach ($xpath->query('//*') ?: [] as $node) {
+        if (!($node instanceof DOMElement)) {
+            continue;
+        }
+        $tag = strtolower($node->localName ?: $node->nodeName);
+        if (in_array($tag, $blockedTags, true)) {
+            $node->parentNode?->removeChild($node);
+            continue;
+        }
+        $toRemove = [];
+        foreach ($node->attributes as $attr) {
+            $aName = strtolower($attr->nodeName);
+            $aLocal = strtolower($attr->localName ?: $attr->nodeName);
+            $aVal = trim($attr->nodeValue);
+            if (str_starts_with($aName, 'on') || str_starts_with($aLocal, 'on')) {
+                $toRemove[] = $attr->nodeName;
+                continue;
+            }
+            if (in_array($aLocal, ['href', 'src', 'action', 'formaction', 'xlink:href'], true) || str_ends_with($aName, ':href')) {
+                $normVal = preg_replace('/[\s\x00-\x1F]+/', '', strtolower($aVal)) ?? '';
+                if (
+                    str_starts_with($normVal, 'javascript:') ||
+                    str_starts_with($normVal, 'vbscript:') ||
+                    (str_starts_with($normVal, 'data:') && !preg_match('#^data:image/(png|jpeg|webp|gif);base64,[a-z0-9+/=]+$#i', $normVal)) ||
+                    preg_match('#^https?://#i', $normVal) ||
+                    str_starts_with($normVal, '//')
+                ) {
+                    $toRemove[] = $attr->nodeName;
+                }
+            }
+            if ($aLocal === 'style' && preg_match('/expression\s*\(|javascript\s*:|url\s*\(\s*["\']?\s*(?:https?:|javascript:|data:(?!image\/(?:png|jpeg|webp|gif);base64))/i', $aVal)) {
+                $toRemove[] = $attr->nodeName;
+            }
+        }
+        foreach ($toRemove as $rmName) {
+            $node->removeAttribute($rmName);
+        }
+    }
+
+    $cleanXml = $dom->saveXML($dom->documentElement);
+    if (!is_string($cleanXml) || $cleanXml === '') {
+        return false;
+    }
+    return file_put_contents($filePath, $cleanXml . "\n", LOCK_EX) !== false;
+}
+
+/**
+ * Validiert echte Datei-Magic-Bytes (MIME), Bildstruktur, SVG-Sicherheit & Abwesenheit von PHP-Code.
+ * Gibt null bei Erfolg oder eine Fehlermeldung zurück.
+ */
+function cms_validate_and_sanitize_media(string $filePath, string $ext): ?string
+{
+    $ext = strtolower($ext);
+    $allowedMimeMap = [
+        'jpg'  => ['image/jpeg'],
+        'jpeg' => ['image/jpeg'],
+        'png'  => ['image/png'],
+        'webp' => ['image/webp'],
+        'gif'  => ['image/gif'],
+        'ico'  => ['image/x-icon', 'image/vnd.microsoft.icon', 'image/png'],
+        'svg'  => ['image/svg+xml', 'text/xml', 'application/xml', 'text/plain'],
+        'mp4'  => ['video/mp4'],
+        'webm' => ['video/webm'],
+        'mov'  => ['video/quicktime', 'video/mp4'],
+    ];
+    if (!isset($allowedMimeMap[$ext])) {
+        return 'Dateiendung nicht erlaubt (' . $ext . ').';
+    }
+    if (!is_file($filePath) || (int) @filesize($filePath) <= 0) {
+        return 'Hochgeladene Datei ist leer.';
+    }
+    if ((int) @filesize($filePath) > 64 * 1024 * 1024) {
+        return 'Datei überschreitet das Sicherheitslimit von 64 MB.';
+    }
+    if (cms_file_contains_executable_payload($filePath)) {
+        return 'Datei wurde abgelehnt (ausführbarer Code / PHP-Tags erkannt).';
+    }
+
+    $finfo = new finfo(FILEINFO_MIME_TYPE);
+    $realMime = strtolower((string) $finfo->file($filePath));
+    if (!in_array($realMime, $allowedMimeMap[$ext], true)) {
+        return 'Dateiinhalt (' . $realMime . ') passt nicht zur Endung .' . $ext . '.';
+    }
+
+    if (in_array($ext, ['jpg', 'jpeg', 'png', 'webp', 'gif'], true)) {
+        if (@getimagesize($filePath) === false) {
+            return 'Ungültige oder manipulierte Bilddatei.';
+        }
+    } elseif ($ext === 'svg') {
+        if (!cms_sanitize_svg_file($filePath)) {
+            return 'Ungültige oder unsichere SVG-Datei.';
+        }
+    }
+    return null;
+}
+
 function cms_create_snapshot(?array $user, string $reason = 'Speichern'): ?string
 {
     global $root;
     $dir = cms_snapshot_dir();
     if (!is_dir($dir)) {
-        @mkdir($dir, 0755, true);
+        @mkdir($dir, 0700, true);
+    } else {
+        @chmod($dir, 0700);
     }
     if (!is_dir($dir) || !is_writable($dir)) {
         return null;
@@ -486,7 +657,7 @@ function cms_create_snapshot(?array $user, string $reason = 'Speichern'): ?strin
         'files'     => $files,
     ];
     @file_put_contents($dir . '/.ht_snap_' . $id . '.json', json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
-    @chmod($dir . '/.ht_snap_' . $id . '.json', 0644);
+    @chmod($dir . '/.ht_snap_' . $id . '.json', 0600);
 
     // Nur die letzten 15 Snapshots behalten
     $all = glob($dir . '/.ht_snap_*.json') ?: [];
@@ -524,9 +695,8 @@ function cms_generate_sitemap(): bool
 {
     global $root;
     $baseUrl = rtrim(get_setting('site_url', defined('SITE_URL') ? SITE_URL : ''), '/');
-    if ($baseUrl === '' && !empty($_SERVER['HTTP_HOST'])) {
-        $scheme = ((!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https')) ? 'https' : 'http';
-        $baseUrl = $scheme . '://' . $_SERVER['HTTP_HOST'];
+    if ($baseUrl === '' && function_exists('gs_trusted_base_url')) {
+        $baseUrl = gs_trusted_base_url();
     }
     if ($baseUrl === '') {
         return false;
@@ -672,7 +842,8 @@ function cms_load_system_settings(): array
         'discord_role_id'          => get_setting('discord_role_id', ''),
         'site_url'                 => get_setting('site_url', defined('SITE_URL') ? SITE_URL : ''),
         'turnstile_site_key'       => get_setting('turnstile_site_key', ''),
-        'turnstile_secret_key'     => get_setting('turnstile_secret_key', ''),
+        'turnstile_secret_key'     => '',
+        'turnstile_secret_key_set' => (trim(get_setting('turnstile_secret_key', '')) !== ''),
         'gemini_api_key'           => '',
         'gemini_api_key_set'       => (trim(get_setting('gemini_api_key', '')) !== ''),
         'cloud_core_url'           => get_setting('cloud_core_url', ''),
@@ -691,11 +862,13 @@ function cms_load_system_settings(): array
         'oidc_enabled'             => get_setting('oidc_enabled', '0'),
         'oidc_issuer'              => get_setting('oidc_issuer', ''),
         'oidc_client_id'           => get_setting('oidc_client_id', ''),
-        'oidc_client_secret'       => get_setting('oidc_client_secret', ''),
+        'oidc_client_secret'       => '',
+        'oidc_client_secret_set'   => (trim(get_setting('oidc_client_secret', '')) !== ''),
         'oidc_admin_group'         => get_setting('oidc_admin_group', get_setting('oidc_allowed_group', '')),
         'oidc_editor_group'        => get_setting('oidc_editor_group', ''),
         'oidc_allow_local_fallback'=> get_setting('oidc_allow_local_fallback', '0'),
         'oidc_redirect_uri'        => oidc_redirect_uri(),
+        'nordik_ui_theme'          => get_setting('nordik_ui_theme', 'default'),
     ];
 }
 
@@ -721,28 +894,13 @@ if (($_GET['action'] ?? '') !== 'public_status') {
     if ($hub['disabled']) {
         cms_json([
             'ok'    => false,
-            'error' => 'Diese CMSS-Instanz wurde deaktiviert' . ($hub['reason'] !== '' ? ': ' . $hub['reason'] : '.'),
+            'error' => 'Diese Nordik-Instanz wurde deaktiviert' . ($hub['reason'] !== '' ? ': ' . $hub['reason'] : '.'),
         ], 403);
     }
 }
 
 if ($method === 'GET') {
     $user = current_user();
-    if ($user && ($user['auth_provider'] ?? '') === 'authentik') {
-        oidc_refresh_session_role(15);
-        $user = current_user();
-    } elseif ($user && ($user['auth_provider'] ?? 'local') === 'local') {
-        $chk = $pdo->prepare('SELECT id, role FROM users WHERE id = :id AND email = :email LIMIT 1');
-        $chk->execute([':id' => (int) ($user['id'] ?? 0), ':email' => (string) ($user['email'] ?? '')]);
-        $dbRow = $chk->fetch(PDO::FETCH_ASSOC);
-        if (!$dbRow) {
-            unset($_SESSION['user']);
-            $user = null;
-        } else {
-            $_SESSION['user']['role'] = (string) ($dbRow['role'] ?: 'admin');
-            $user = current_user();
-        }
-    }
     if (($_GET['action'] ?? '') === 'public_status') {
         $tamper = gs_verify_integrity();
         if ($tamper['tampered']) {
@@ -934,6 +1092,9 @@ if ($method === 'GET') {
                 }
                 $absPath = $file->getPathname();
                 $relPath = ltrim(str_replace('\\', '/', substr($absPath, strlen($root))), '/');
+                if (cms_is_excluded_export_path($relPath)) {
+                    continue;
+                }
                 $zip->addFile($absPath, $relPath);
             }
         };
@@ -957,7 +1118,7 @@ if ($method === 'GET') {
         $zip->close();
 
         $brandSlug = preg_replace('/[^a-z0-9-]+/i', '-', strtolower((string) ($siteData['brand']['name'] ?? 'website'))) ?: 'website';
-        $downloadName = trim($brandSlug, '-') . '-cmss-vollbackup-' . date('Y-m-d') . '.zip';
+        $downloadName = trim($brandSlug, '-') . '-nordik-vollbackup-' . date('Y-m-d') . '.zip';
 
         header('Content-Type: application/zip');
         header('Content-Disposition: attachment; filename="' . $downloadName . '"');
@@ -968,7 +1129,7 @@ if ($method === 'GET') {
         exit;
     }
 
-    // Systemordner-Export als schlanke Core-Update-ZIP (ohne Daten, Bilder & Datenbank)
+    // Systemordner-Export als schlanke Core-Update-ZIP (NUR auf der Master-Instanz mit RSA-2048-Signatur)
     if (($_GET['action'] ?? '') === 'export_core_zip') {
         if (!$user) {
             cms_json(['ok' => false, 'error' => 'Nicht angemeldet.'], 401);
@@ -977,6 +1138,10 @@ if ($method === 'GET') {
         if (!class_exists('ZipArchive')) {
             cms_json(['ok' => false, 'error' => 'PHP ZipArchive-Erweiterung ist auf diesem Server nicht aktiv.'], 500);
         }
+        $privPath = $root . '/control/.ht_hub_private.pem';
+        if (!is_file($privPath) || !function_exists('openssl_sign')) {
+            cms_json(['ok' => false, 'error' => 'Core-Update-ZIPs können aus Sicherheitsgründen ausschließlich auf der Master-Instanz (mit RSA-2048 Private Key) signiert und exportiert werden.'], 403);
+        }
 
         $tmpZip = STORAGE_DIR . '/.ht_core_export_' . bin2hex(random_bytes(6)) . '.zip';
         $zip = new ZipArchive();
@@ -984,7 +1149,8 @@ if ($method === 'GET') {
             cms_json(['ok' => false, 'error' => 'Core-ZIP konnte nicht erstellt werden.'], 500);
         }
 
-        $addCoreFolder = function (string $relFolder) use ($zip, $root): void {
+        $manifestFiles = [];
+        $addCoreFolder = function (string $relFolder) use ($zip, $root, &$manifestFiles): void {
             $absDir = $root . '/' . trim($relFolder, '/');
             if (!is_dir($absDir)) {
                 return;
@@ -999,23 +1165,51 @@ if ($method === 'GET') {
                 }
                 $absPath = $file->getPathname();
                 $relPath = ltrim(str_replace('\\', '/', substr($absPath, strlen($root))), '/');
+                if ($relPath === 'includes/config.php' || cms_is_excluded_export_path($relPath)) {
+                    continue;
+                }
                 $zip->addFile($absPath, $relPath);
+                $manifestFiles[$relPath] = (string) hash_file('sha256', $absPath);
             }
         };
 
         foreach (['cms', 'api', 'includes', 'assets/js', 'assets/css', 'tools', 'admin'] as $coreDir) {
             $addCoreFolder($coreDir);
         }
-        if (is_file($root . '/.htaccess')) {
-            $zip->addFile($root . '/.htaccess', '.htaccess');
+        foreach (['.htaccess', 'assets/.htaccess', 'data/.htaccess', 'storage/.htaccess'] as $htRel) {
+            if (is_file($root . '/' . $htRel)) {
+                $zip->addFile($root . '/' . $htRel, $htRel);
+                $manifestFiles[$htRel] = (string) hash_file('sha256', $root . '/' . $htRel);
+            }
         }
 
-        $ver = preg_replace('/[^a-z0-9._-]+/i', '', (string) ($siteData['version'] ?? '1.3')) ?: '1.3';
-        $zip->addFromString('gs-cmss-core.json', json_encode([
+        ksort($manifestFiles);
+        $ver = preg_replace('/[^a-z0-9._-]+/i', '', (string) ($siteData['version'] ?? '1.8')) ?: '1.8';
+        $metaJson = (string) json_encode([
             'type'       => 'gs-cmss-core-update',
             'version'    => $ver,
             'exportedAt' => date('c'),
-        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
+        $zip->addFromString('gs-cmss-core.json', $metaJson);
+        $manifestFiles['gs-cmss-core.json'] = hash('sha256', $metaJson);
+
+        $manifestPayload = (string) json_encode([
+            'type'     => 'gs-cmss-core-update',
+            'version'  => $ver,
+            'issuedAt' => time(),
+            'files'    => $manifestFiles,
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $privKey = (string) @file_get_contents($privPath);
+        $sigBin = '';
+        if ($privKey === '' || !@openssl_sign($manifestPayload, $sigBin, $privKey, OPENSSL_ALGO_SHA256)) {
+            $zip->close();
+            @unlink($tmpZip);
+            cms_json(['ok' => false, 'error' => 'RSA-2048-Signierung des Core-Updates fehlgeschlagen.'], 500);
+        }
+        $zip->addFromString('gs-cmss-core.sig.json', (string) json_encode([
+            'payload'   => $manifestPayload,
+            'signature' => base64_encode($sigBin),
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
 
         $coreSecret = defined('CMSS_CORE_ZIP_SECRET') ? (string) CMSS_CORE_ZIP_SECRET : '';
         if ($coreSecret !== '' && defined('ZipArchive::EM_AES_256')) {
@@ -1026,7 +1220,7 @@ if ($method === 'GET') {
 
         $zip->close();
 
-        $downloadName = 'gs-cmss-core-v' . $ver . '-' . date('Y-m-d') . '.zip';
+        $downloadName = 'gs-nordik-core-v' . $ver . '-' . date('Y-m-d') . '.zip';
         header('Content-Type: application/zip');
         header('Content-Disposition: attachment; filename="' . $downloadName . '"');
         header('Content-Length: ' . filesize($tmpZip));
@@ -1077,6 +1271,9 @@ if ($method === 'GET') {
                 }
                 $absPath = $file->getPathname();
                 $relPath = ltrim(str_replace('\\', '/', substr($absPath, strlen($root))), '/');
+                if (cms_is_excluded_export_path($relPath)) {
+                    continue;
+                }
                 if ($filter && !$filter($relPath)) {
                     continue;
                 }
@@ -1093,7 +1290,7 @@ if ($method === 'GET') {
             $zip->addFromString('includes/config.php', $cfgContent);
         }
 
-        foreach (['api/app.php', 'api/oidc.php', 'api/submit.php', 'tools/router.php', '.htaccess', 'storage/.htaccess', 'storage/index.php', 'LICENSE'] as $single) {
+        foreach (['api/app.php', 'api/oidc.php', 'api/submit.php', 'tools/router.php', 'tools/warp.php', 'tools/cron.php', 'tools/manage-users.php', '.htaccess', 'assets/.htaccess', 'data/.htaccess', 'storage/.htaccess', 'storage/index.php', 'LICENSE'] as $single) {
             if (is_file($root . '/' . $single)) {
                 $zip->addFile($root . '/' . $single, $single);
             }
@@ -1176,6 +1373,9 @@ ENG
                 }
                 $absPath = $file->getPathname();
                 $relPath = ltrim(str_replace('\\', '/', substr($absPath, strlen($root))), '/');
+                if (cms_is_excluded_export_path($relPath)) {
+                    continue;
+                }
                 if ($filter && !$filter($relPath)) {
                     continue;
                 }
@@ -1204,7 +1404,7 @@ ENG
             });
         }
 
-        foreach (['.htaccess', 'index.html', 'storage/.htaccess', 'storage/index.php'] as $singleFile) {
+        foreach (['.htaccess', 'assets/.htaccess', 'data/.htaccess', 'index.html', 'storage/.htaccess', 'storage/index.php'] as $singleFile) {
             if (is_file($root . '/' . $singleFile)) {
                 $zip->addFile($root . '/' . $singleFile, $singleFile);
             }
@@ -1263,8 +1463,8 @@ ENG
             ],
             'footer' => [
                 'tagline' => [
-                    'de' => 'Erstellt mit dem Gamet Studios CMSS Framework.',
-                    'en' => 'Built with the Gamet Studios CMSS Framework.',
+                    'de' => 'Erstellt mit dem Gamet Studios Nordik Framework.',
+                    'en' => 'Built with the Gamet Studios Nordik Framework.',
                 ],
                 'columns' => [
                     'de' => [[
@@ -1344,7 +1544,7 @@ ENG
             'home' => [
                 'hero' => [
                     'eyebrow'  => 'Willkommen',
-                    'title'    => 'Deine neue <span class="accent">Webseite</span> mit CMSS.',
+                    'title'    => 'Deine neue <span class="accent">Webseite</span> mit Nordik.',
                     'subtitle' => 'Dies ist ein blanko Starter-Template. Öffne /cms, lege deinen ersten Account an und passe Texte, Farben, Logos und Abschnitte direkt live an.',
                     'ctas'     => [['label' => 'Über uns', 'href' => '/de/ueber-uns'], ['label' => 'Kontakt', 'href' => '/de/kontakt']],
                     'meta'     => [
@@ -1356,7 +1556,7 @@ ENG
                 'features' => [
                     'eyebrow' => 'Platzhalter-Bereich',
                     'title'   => 'Drei Dinge, die dieses Template kann.',
-                    'intro'   => 'Bearbeite diese Karten im CMSS oder füge weitere Abschnitte hinzu.',
+                    'intro'   => 'Bearbeite diese Karten in Nordik oder füge weitere Abschnitte hinzu.',
                     'items'   => [
                         ['icon' => '✦', 'title' => 'Visueller Baukasten', 'body' => 'In /cms Texte, Übergänge und Hintergründe live anpassen.'],
                         ['icon' => '◐', 'title' => 'Eigene Marke & Farben', 'body' => 'Logos, Schriften und Akzentfarben unter Design & Framework ändern.'],
@@ -1366,7 +1566,7 @@ ENG
             ],
             'about' => [
                 'hero' => ['eyebrow' => 'Über uns', 'title' => 'Platzhalter-Seite für deine <span class="accent">Geschichte</span>.', 'subtitle' => 'Hier kannst du beschreiben, wer du bist.'],
-                'text' => ['eyebrow' => 'Vorstellung', 'title' => 'Ein sauberer Text-Abschnitt.', 'body' => ['Dieser Text ist ein Platzhalter und kann direkt im Gamet Studios CMSS bearbeitet werden.']],
+                'text' => ['eyebrow' => 'Vorstellung', 'title' => 'Ein sauberer Text-Abschnitt.', 'body' => ['Dieser Text ist ein Platzhalter und kann direkt in Gamet Studios Nordik bearbeitet werden.']],
             ],
             'join' => [
                 'cta' => ['eyebrow' => 'Nächster Schritt', 'title' => 'Bereit für deine eigene Seite?', 'subtitle' => 'Öffne /cms und lege deinen ersten Admin-Account an.', 'ctas' => [['label' => 'Zum Kontaktformular', 'href' => '/de/kontakt']]],
@@ -1394,7 +1594,7 @@ ENG
             'home' => [
                 'hero' => [
                     'eyebrow'  => 'Welcome',
-                    'title'    => 'Your new <span class="accent">website</span> powered by CMSS.',
+                    'title'    => 'Your new <span class="accent">website</span> powered by Nordik.',
                     'subtitle' => 'This is a blank starter template. Open /cms, create your first admin account, and customize everything live.',
                     'ctas'     => [['label' => 'About us', 'href' => '/en/about'], ['label' => 'Contact', 'href' => '/en/contact']],
                     'meta'     => [
@@ -1406,7 +1606,7 @@ ENG
                 'features' => [
                     'eyebrow' => 'Placeholder section',
                     'title'   => 'Three things this template gives you.',
-                    'intro'   => 'Edit these cards in the CMSS or add more sections.',
+                    'intro'   => 'Edit these cards in Nordik or add more sections.',
                     'items'   => [
                         ['icon' => '✦', 'title' => 'Visual page builder', 'body' => 'Edit copy, transitions, and backgrounds live in /cms.'],
                         ['icon' => '◐', 'title' => 'Custom brand & colors', 'body' => 'Customize logos, fonts, and colors under Design & Framework.'],
@@ -1416,7 +1616,7 @@ ENG
             ],
             'about' => [
                 'hero' => ['eyebrow' => 'About us', 'title' => 'Placeholder page for your <span class="accent">story</span>.', 'subtitle' => 'Share who you are.'],
-                'text' => ['eyebrow' => 'Introduction', 'title' => 'A clean text block.', 'body' => ['This is placeholder text you can edit directly in Gamet Studios CMSS.']],
+                'text' => ['eyebrow' => 'Introduction', 'title' => 'A clean text block.', 'body' => ['This is placeholder text you can edit directly in Gamet Studios Nordik.']],
             ],
             'join' => [
                 'cta' => ['eyebrow' => 'Next step', 'title' => 'Ready to build your site?', 'subtitle' => 'Open /cms and create your first admin account.', 'ctas' => [['label' => 'Go to contact form', 'href' => '/en/contact']]],
@@ -1440,19 +1640,19 @@ ENG
             'imprint' => ['hero' => ['eyebrow' => 'Legal', 'title' => 'Imprint', 'subtitle' => 'Legal disclosure.']],
         ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n");
 
-        $zip->addFromString('data/de/projects.json', json_encode(['items' => [['slug' => 'beispiel-projekt', 'title' => 'Beispiel-Projekt', 'tagline' => 'Ein Platzhalter-Projekt.', 'tags' => ['Platzhalter'], 'image' => '', 'status' => 'Aktiv', 'year' => '2026', 'role' => 'Konzept', 'website' => 'https://beispiel.de', 'body' => ['Beispieltext im GS CMSS Framework.']]]], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) . "\n");
-        $zip->addFromString('data/en/projects.json', json_encode(['items' => [['slug' => 'beispiel-projekt', 'title' => 'Sample Project', 'tagline' => 'A placeholder project.', 'tags' => ['Placeholder'], 'image' => '', 'status' => 'Active', 'year' => '2026', 'role' => 'Concept', 'website' => 'https://example.com', 'body' => ['Sample text inside GS CMSS Framework.']]]], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) . "\n");
+        $zip->addFromString('data/de/projects.json', json_encode(['items' => [['slug' => 'beispiel-projekt', 'title' => 'Beispiel-Projekt', 'tagline' => 'Ein Platzhalter-Projekt.', 'tags' => ['Platzhalter'], 'image' => '', 'status' => 'Aktiv', 'year' => '2026', 'role' => 'Konzept', 'website' => 'https://beispiel.de', 'body' => ['Beispieltext im Gamet Studios Nordik Framework.']]]], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) . "\n");
+        $zip->addFromString('data/en/projects.json', json_encode(['items' => [['slug' => 'beispiel-projekt', 'title' => 'Sample Project', 'tagline' => 'A placeholder project.', 'tags' => ['Placeholder'], 'image' => '', 'status' => 'Active', 'year' => '2026', 'role' => 'Concept', 'website' => 'https://example.com', 'body' => ['Sample text inside Gamet Studios Nordik Framework.']]]], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) . "\n");
         $zip->addFromString('data/de/members.json', json_encode(['items' => [['slug' => 'beispiel-mitglied', 'name' => 'Max Mustermann', 'role' => 'Gründer / Beispiel-Mitglied', 'since' => '2026', 'quote' => 'Ein kurzes Zitat als Platzhalter.', 'bio' => ['Hier steht eine kurze Biografie.'], 'skills' => [], 'links' => []]]], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) . "\n");
         $zip->addFromString('data/en/members.json', json_encode(['items' => [['slug' => 'beispiel-mitglied', 'name' => 'Alex Example', 'role' => 'Founder / Sample Member', 'since' => '2026', 'quote' => 'A short placeholder quote.', 'bio' => ['A short biography.'], 'skills' => [], 'links' => []]]], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) . "\n");
-        $zip->addFromString('data/journal/de/willkommen.md', "---\ntitle: Willkommen im Journal\ndate: " . date('Y-m-d') . "\nexcerpt: Ein erster Platzhalter-Artikel im Markdown-Format.\ncategory: Info\nauthor: Redaktion\n---\n\n## Dein erster Blog-Post\n\nDies ist ein **Platzhalter-Artikel** im GS CMSS Framework.\n");
+        $zip->addFromString('data/journal/de/willkommen.md', "---\ntitle: Willkommen im Journal\ndate: " . date('Y-m-d') . "\nexcerpt: Ein erster Platzhalter-Artikel im Markdown-Format.\ncategory: Info\nauthor: Redaktion\n---\n\n## Dein erster Blog-Post\n\nDies ist ein **Platzhalter-Artikel** im Gamet Studios Nordik Framework.\n");
         $zip->addFromString('data/journal/de/index.json', json_encode(['willkommen'], JSON_PRETTY_PRINT) . "\n");
 
         // 4) Dokumentation & Lizenz (SETUP.md, README.md, LICENSE) immer aktuell aus dem System einbinden
         $docFiles = [
             'SETUP.md' => <<<'STP'
-# GS CMSS Framework — Setup & Erste Schritte
+# Gamet Studios Nordik — Setup & Erste Schritte
 
-Dieses Dokument beschreibt Schritt für Schritt, wie du auf Basis des **GS CMSS Frameworks** eine komplett neue, eigene Webseite aufsetzt, konfigurierst und live schaltest.
+Dieses Dokument beschreibt Schritt für Schritt, wie du auf Basis von **Gamet Studios Nordik** eine komplett neue, eigene Webseite aufsetzt, konfigurierst und live schaltest.
 
 ---
 
@@ -1464,7 +1664,7 @@ Dieses Dokument beschreibt Schritt für Schritt, wie du auf Basis des **GS CMSS 
 - **Schreibrechte** für den Webserver-Benutzer auf:
   - `storage/` (SQLite-Tresor-Datenbank)
   - `data/` (Seiten-, Layout-, Projekt-, Mitglieder- & Journal-Dateien)
-  - `assets/icons/` & `assets/images/` (Medien-Uploads aus dem CMSS)
+  - `assets/icons/` & `assets/images/` (Medien-Uploads aus Nordik)
   - `de/` & `en/` (für neue Seiten und generierte Journal-HTMLs)
 
 ### Lokal auf dem Mac testen
@@ -1474,26 +1674,26 @@ php -S localhost:8080 tools/router.php
 ```
 Danach erreichst du:
 - Webseite: `http://localhost:8080/de/`
-- Gamet Studios CMSS: `http://localhost:8080/cms`
+- Gamet Studios Nordik: `http://localhost:8080/cms`
 
 ---
 
 ## 2. Ersten Administrator-Account anlegen (`/cms`)
 
 1. Öffne im Browser **`https://deine-domain.de/cms`** (oder lokal `http://localhost:8080/cms`, funktioniert bewusst nur am Desktop).
-2. Beim ersten Start mit einer frischen Blanko-Datenbank (`0` Accounts) erscheint automatisch der Einrichtungs-Screen **„Ersten Administrator-Account anlegen“** (Name, E-Mail, Passwort mit mind. 8 Zeichen).
-3. Sobald du auf **„Account anlegen & CMSS starten“** klickst, wird dein Admin-Konto erstellt, du wirst direkt eingeloggt und die neue Instanz meldet sich beim Lizenz-Hub.
+2. Beim ersten Start mit einer frischen Blanko-Datenbank (`0` Accounts) erscheint automatisch der Einrichtungs-Screen **„Ersten Administrator-Account anlegen“** (Name, E-Mail, Passwort mit mind. 10 Zeichen).
+3. Sobald du auf **„Account anlegen & Nordik starten“** klickst, wird dein Admin-Konto erstellt, du wirst direkt eingeloggt und die neue Instanz meldet sich beim Lizenz-Hub.
 4. Weitere Team-Mitglieder (als `Admin` oder `Editor`) kannst du jederzeit unter **„Postfach & Accounts“ → „Accounts“** anlegen oder später **Authentik SSO (OIDC)** verbinden.
 
 ---
 
 ## 3. Marke, Logos, Farben & Version einstellen
 
-Öffne oben im CMSS den Reiter **„Design & Framework“ → „Marke & Farben“**:
+Öffne oben in Nordik den Reiter **„System“ → „Marke & Farben“**:
 
 1. **Webseiten- / Markenname & Version (`v:`):**
    - Ändere „Meine Marke“ auf deinen Projektnamen.
-   - Rechts neben dem Logo in der oberen CMSS-Leiste (oder hier im Tab) kannst du über `v:` deine eigene Versionsnummer eintragen (z. B. `1.0`).
+   - Rechts neben dem Logo in der oberen Nordik-Leiste (oder hier im Tab) kannst du über `v:` deine eigene Versionsnummer eintragen (z. B. `1.0`).
 2. **Logos & Favicon hochladen:**
    - Wähle bei „Logo-Darstellung“ entweder **Text-Logo** oder **Eigenes Logo-Bild (Dark / Light)**.
    - Lade ein helles Logo für den Dark Mode, ein dunkles Logo für den Light Mode sowie dein **Favicon** hoch.
@@ -1559,11 +1759,11 @@ Bevor die Seite öffentlich geht, unbedingt noch folgende Dateien mit deinen eig
 
 - [ ] **HTTPS / SSL** aktivieren (Session-Cookies setzen dann automatisch das `Secure`-Flag).
 - [ ] Prüfen, dass **`https://deine-domain.de/storage/`**, **`/includes/`** und **`/tools/`** im Browser mit **`403 Forbidden`** blockiert werden (`.htaccess` muss aktiv sein).
-- [ ] Alle Änderungen im CMSS über **`● Speichern`** oben rechts sichern.
+- [ ] Alle Änderungen in Nordik über **`● Speichern`** oben rechts sichern.
 - [ ] Optionales Test-Postfach prüfen und Test-Einsendungen löschen.
 STP,
             'README.md' => <<<'RDM'
-# Gamet Studios CMSS (v1.4)
+# Gamet Studios Nordik (v1.8)
 
 Ein schnelles, modulares **Visual-CMS & Multi-Site-Framework** ohne Build-Server, ohne Node.js-Pflicht im Hosting und ohne MySQL — entwickelt für klassisches Shared-Hosting (Plesk, Apache, nginx) sowie lokale Entwicklung.
 
@@ -1572,11 +1772,13 @@ Ein schnelles, modulares **Visual-CMS & Multi-Site-Framework** ohne Build-Server
 > **Dokumentation:** Siehe [`DOCUMENTATION.md`](DOCUMENTATION.md).  
 > **Updates & Community:** Die neusten verschlüsselten Core-Updates gibt es immer auf unserem [Discord](https://dsc.gg/gametstudios).
 
+> **Wichtiger Hinweis zu System-Logos:** Die **Gamet Studios Nordik**-Logos und Icons in den Systemdateien (`cms/`, `admin/`, `includes/`, `assets/js/` usw.) sind fester Bestandteil des geschützten Systemkerns und **dürfen nicht einfach ausgetauscht, entfernt oder verändert werden**. Das eigene Kunden-Logo und Kunden-Favicon für die öffentliche Webseite werden ausschließlich in den Einstellungen unter *Marke & Farben* (`data/site.json`) gepflegt.
+
 ---
 
 ## Was dieses System besonders macht
 
-- **Start-Dashboard & automatische Update-Benachrichtigung:** Übersicht über Seiten, Projekte, Mitglieder, Journal, Postfach und Medien. Zeigt automatisch ein Banner an, sobald eine neuere CMSS-Version verfügbar ist, plus Changelog-Modal nach jedem Update oder Hotfix.
+- **Start-Dashboard & automatische Update-Benachrichtigung:** Übersicht über Seiten, Projekte, Mitglieder, Journal, Postfach und Medien. Zeigt automatisch ein Banner an, sobald eine neuere Nordik-Version verfügbar ist, plus Changelog-Modal nach jedem Update oder Hotfix.
 - **Visual Drag & Drop Page Builder:**
   - Abschnitte direkt in der Live-Vorschau per **`⠿ Ziehen`** verschieben, duplizieren oder löschen.
   - **Bausteine-Palette:** `Spalten-Layout` (1–4 Spalten mit *Auto*-Sizing), `Textblock`, `Bild`, `Bild + Text`, `Video (YouTube/MP4)`, `Buttons`, `Zitat`, `FAQ / Accordion`, `Trenner / Abstand`, `CTA-Banner`, `Features`, `Projekte-Grid`, `Team-Grid`.
@@ -1589,7 +1791,7 @@ Ein schnelles, modulares **Visual-CMS & Multi-Site-Framework** ohne Build-Server
 - **Medien & SEO-Automatisierung:**
   - Chunked Uploads (`512 KB` Multipart) + automatische **WebP-Konvertierung & Skalierung** (max. `1920px`).
   - Markierung ungenutzter Medien (`⚠ Ungenutzt`).
-  - Pro-Seite **SEO- & OpenGraph-Editor**, **Redirect-Manager**, optional im CMSS editierbare **Rechtstexte** und automatische **`sitemap.xml`** beim Speichern.
+  - Pro-Seite **SEO- & OpenGraph-Editor**, **Redirect-Manager**, optional in Nordik editierbare **Rechtstexte** und automatische **`sitemap.xml`** beim Speichern.
 - **Betrieb & Sicherheit:**
   - **System-Health-Check**, **automatische JSON-Snapshots** (letzte 15 Stände mit 1-Klick-Rollback), **SQLite-Audit-Log** und **Wartungsmodus** (Team arbeitet weiter normal).
   - Geschützte SQLite-Datenbank in `storage/.ht_gs_vault_9f4c2a8e1b7d3e6f.sqlite`, `.htaccess`-Sperren, Brute-Force-Rate-Limit, Cloudflare Turnstile, **SHA-256-Integritätssiegel** & **signierte Lizenz-Prüfung**.
@@ -1605,9 +1807,9 @@ Ein schnelles, modulares **Visual-CMS & Multi-Site-Framework** ohne Build-Server
 ├── index.html               # Einstieg (Standard: /de/)
 ├── .htaccess                # Clean URLs & Schutz für storage/, includes/, tools/
 ├── SETUP.md                 # Schritt-für-Schritt-Setup (Plesk / Server / Lokal)
-├── DOCUMENTATION.md         # Vollständiges CMSS-Handbuch
+├── DOCUMENTATION.md         # Vollständiges Nordik-Handbuch
 ├── LICENSE                  # Gamet Studios Source-Available License
-├── cms/                     # Visual CMSS Oberfläche (cms.js, index.php, changelog.json)
+├── cms/                     # Visual Nordik Oberfläche (cms.js, index.php, changelog.json)
 ├── api/                     # Backend-Endpunkte (cms.php, oidc.php, submit.php, social-feed.php)
 ├── includes/                # DB, Auth/RBAC, OIDC, Discord, Integritäts- & Lizenzprüfung
 ├── admin/                   # Klassisches Postfach- & Formular-Dashboard
@@ -1636,7 +1838,7 @@ php -S localhost:8080 tools/router.php
 Danach im Browser **`http://localhost:8080/cms`** öffnen.
 RDM,
             'LICENSE' => <<<'LIC'
-# Gamet Studios CMSS — Source-Available License (v1.0)
+# Gamet Studios Nordik — Source-Available License (v1.0)
 
 Copyright (c) 2026 Gamet Studios – Pieter Mooldijk (`contact@gametstudios.media`)  
 All Rights Reserved. / Alle Rechte vorbehalten.
@@ -1645,20 +1847,20 @@ All Rights Reserved. / Alle Rechte vorbehalten.
 
 ## DEUTSCHE FASSUNG (Maßgebliche Bedingungen)
 
-Diese Software („Gamet Studios CMSS“ bzw. „die Software“) ist **Source-Available** (der Quellcode ist einsehbar), jedoch **keine Open-Source-Software** im Sinne von MIT, Apache oder GPL. Mit dem Herunterladen, Kopieren, Installieren oder Betreiben der Software erklären Sie sich mit den folgenden Bedingungen einverstanden:
+Diese Software („Gamet Studios Nordik“ bzw. „die Software“) ist **Source-Available** (der Quellcode ist einsehbar), jedoch **keine Open-Source-Software** im Sinne von MIT, Apache oder GPL. Mit dem Herunterladen, Kopieren, Installieren oder Betreiben der Software erklären Sie sich mit den folgenden Bedingungen einverstanden:
 
 ### 1. Erlaubte Nutzung
 Ihnen wird ein einfaches, widerrufliches, nicht übertragbares und nicht unterlizenzierbares Recht eingeräumt, die Software auf einem eigenen Webserver oder Webhosting für **private, nicht-kommerzielle oder ausdrücklich von Gamet Studios freigegebene Projekte** zu betreiben. Sie dürfen eigene Inhalte (`data/`), eigene Medien (`assets/images/`, `assets/icons/`) sowie eigene Inhaltsseiten (`de/`, `en/`) frei erstellen und pflegen.
 
 ### 2. Verbotene Handlungen (Kein Eingriff in den Kern & kein Missbrauch)
 Ohne vorherige schriftliche Genehmigung durch Gamet Studios ist es **ausdrücklich untersagt**:
-1. **Veränderung des Systemkerns:** Dateien des CMSS-Systemkerns (`cms/`, `api/`, `includes/`, `assets/js/`, `assets/css/`, `tools/`, `admin/`) zu verändern, zu manipulieren, zu umgehen oder in abgeleiteter Form weiterzuverbreiten.
+1. **Veränderung des Systemkerns:** Dateien des Nordik-Systemkerns (`cms/`, `api/`, `includes/`, `assets/js/`, `assets/css/`, `tools/`, `admin/`) zu verändern, zu manipulieren, zu umgehen oder in abgeleiteter Form weiterzuverbreiten.
 2. **Umgehung von Schutzmechanismen:** Die Integritätsprüfung (`includes/integrity.php`, `GS_INTEGRITY_SEAL`), den stündlichen Lizenz-Heartbeat (`includes/telemetry.php`), die Remote-Deaktivierung oder den Core-Update-Schutz zu entfernen, zu blockieren, zu verfälschen oder zu deaktivieren.
 3. **Kommerzielle Nutzung & Weiterverkauf:** Die Software gegen Entgelt weiterzuverkaufen, zu vermieten, als eigene White-Label-Lösung oder als gehosteten Dienst (SaaS) Dritten anzubieten oder für kommerzielle Kundenprojekte einzusetzen.
 4. **Missbrauch:** Die Software für rechtswidrige Zwecke, Phishing, Spam, Malware-Verbreitung, Betrug, Urheberrechtsverletzungen oder sonstige missbräuchliche Inhalte zu nutzen.
 
 ### 3. Telemetrie, Integritätsprüfung & Remote-Deaktivierung
-1. Jede betriebene Instanz übermittelt zur Lizenz-, Versions- und Integritätsprüfung einmal pro Stunde sowie bei explizitem Abgleich technische Betriebsdaten (`site_id`, Domain/URL, Markenname, CMSS-Version, PHP-Version, Server-IP) an den zentralen Lizenz-Server von Gamet Studios (`https://gametstudios.media/control/api.php`).
+1. Jede betriebene Instanz übermittelt zur Lizenz-, Versions- und Integritätsprüfung einmal pro Stunde sowie bei explizitem Abgleich technische Betriebsdaten (`site_id`, Domain/URL, Markenname, Nordik-Version, PHP-Version, Server-IP) an den zentralen Lizenz-Server von Gamet Studios (`https://gametstudios.media/control/api.php`).
 2. Bei einem Verstoß gegen diese Lizenzbedingungen, bei Manipulation am geschützten Systemkern oder bei missbräuchlicher Nutzung der Software erlischt Ihr Nutzungsrecht automatisch mit sofortiger Wirkung. Gamet Studios ist in diesem Fall berechtigt, die betroffene Instanz technisch über den Remote-Notschalter zu deaktivieren.
 
 ### 4. Gewährleistungs- und Haftungsausschluss
@@ -1671,20 +1873,20 @@ Es gilt das Recht der Bundesrepublik Deutschland unter Ausschluss des UN-Kaufrec
 
 ## ENGLISH VERSION
 
-This software ("Gamet Studios CMSS" or "the Software") is **Source-Available**, NOT Open Source (not MIT, Apache, or GPL). By downloading, copying, installing, or operating the Software, you agree to the following terms:
+This software ("Gamet Studios Nordik" or "the Software") is **Source-Available**, NOT Open Source (not MIT, Apache, or GPL). By downloading, copying, installing, or operating the Software, you agree to the following terms:
 
 ### 1. Permitted Use
 You are granted a non-exclusive, revocable, non-transferable, non-sublicensable right to install and operate the Software on your own hosting/server for **personal, non-commercial, or explicitly Gamet Studios-approved projects**. You may freely create and edit your own content (`data/`), media (`assets/images/`, `assets/icons/`), and page shells (`de/`, `en/`).
 
 ### 2. Prohibited Actions (No Core Modification & No Abuse)
 Without prior written permission from Gamet Studios, you are **strictly prohibited** from:
-1. **Modifying the Core:** Modifying, patching, bypassing, or redistributing modified versions of the CMSS core files (`cms/`, `api/`, `includes/`, `assets/js/`, `assets/css/`, `tools/`, `admin/`).
+1. **Modifying the Core:** Modifying, patching, bypassing, or redistributing modified versions of the Nordik core files (`cms/`, `api/`, `includes/`, `assets/js/`, `assets/css/`, `tools/`, `admin/`).
 2. **Bypassing Protections:** Removing, blocking, spoofing, or disabling the integrity check (`includes/integrity.php`, `GS_INTEGRITY_SEAL`), the hourly telemetry heartbeat (`includes/telemetry.php`), remote deactivation, or Core Update encryption.
 3. **Commercial Use & Resale:** Selling, renting, sublicensing, rebranding as your own product, offering as SaaS, or deploying for commercial client projects.
 4. **Abuse:** Using the Software for unlawful purposes, phishing, spam, malware distribution, fraud, copyright infringement, or abusive content.
 
 ### 3. Telemetry, Integrity & Remote Deactivation
-1. Each active instance transmits technical status metadata (`site_id`, domain/URL, brand name, CMSS version, PHP version, server IP) once per hour and on explicit sync to Gamet Studios (`https://gametstudios.media/control/api.php`) to verify license and integrity status.
+1. Each active instance transmits technical status metadata (`site_id`, domain/URL, brand name, Nordik version, PHP version, server IP) once per hour and on explicit sync to Gamet Studios (`https://gametstudios.media/control/api.php`) to verify license and integrity status.
 2. Any violation of these terms, tampering with protected core files, or abusive operation immediately terminates your license. Gamet Studios reserves the right to remotely deactivate non-compliant or abusive instances at any time.
 
 ### 4. Disclaimer of Warranty & Limitation of Liability
@@ -1698,7 +1900,7 @@ This license is governed by the laws of the Federal Republic of Germany.
 Kontakt / Licensing Inquiries: `contact@gametstudios.media`
 LIC,
             'DOCUMENTATION.md' => <<<'DOC'
-# Gamet Studios CMSS — Dokumentation (v1.4)
+# Gamet Studios Nordik — Dokumentation (v1.8)
 
 Vollständiges Handbuch für Redakteure und Administratoren.  
 Für die Erstinstallation siehe [`SETUP.md`](SETUP.md) · Lizenzbedingungen siehe [`LICENSE`](LICENSE) · Kurzüberblick siehe [`README.md`](README.md).
@@ -1707,7 +1909,7 @@ Für die Erstinstallation siehe [`SETUP.md`](SETUP.md) · Lizenzbedingungen sieh
 
 ## 1. System-Überblick
 
-Das **Gamet Studios CMSS** besteht aus zwei klar getrennten Schichten:
+Das **Gamet Studios Nordik** besteht aus zwei klar getrennten Schichten:
 1. **Systemkern (updatefähig per Core-Update):** `cms/`, `api/`, `includes/`, `assets/js/`, `assets/css/`, `tools/`, `admin/`, `.htaccess`
 2. **Deine Inhalte & Daten (bleiben bei Updates erhalten):** `data/`, `assets/images/`, `assets/icons/`, `storage/`, `de/`, `en/`
 
@@ -1719,10 +1921,10 @@ Das **Gamet Studios CMSS** besteht aus zwei klar getrennten Schichten:
 Direkt nach dem Login unter `/cms` landest du auf dem **Start-Dashboard** mit:
 - Schnellstatistiken (Seiten, Projekte, Mitglieder, Journal-Posts, ungelesene Postfach-Nachrichten, Medien)
 - Direktaktionen (*Seiten bearbeiten*, *Neuer Blogpost*, *Design & Marke*, *System & Backups*)
-- **Automatischer Update-Benachrichtigung:** Sobald auf `gametstudios.media` eine neuere CMSS-Version verfügbar ist, erscheint ein Hinweis-Banner mit direktem Link zum Discord (`https://dsc.gg/gametstudios`).
+- **Automatischer Update-Benachrichtigung:** Sobald auf `gametstudios.media` eine neuere Nordik-Version verfügbar ist, erscheint ein Hinweis-Banner mit direktem Link zum Discord (`https://dsc.gg/gametstudios`).
 
 ### Siri-Style Command Palette (`Cmd + K` / `Strg + K`)
-Drücke überall im CMSS **`Cmd + K`** (Mac) bzw. **`Strg + K`** (Windows/Linux), um Aktionen per natürlicher Sprache auszuführen, z. B.:
+Drücke überall in Nordik **`Cmd + K`** (Mac) bzw. **`Strg + K`** (Windows/Linux), um Aktionen per natürlicher Sprache auszuführen, z. B.:
 - *„Startseite“*, *„Journal“*, *„Medien“*, *„Postfach“*
 - *„Wartungsmodus an“* / *„Wartungsmodus aus“*
 - *„Neuer Blogpost“*, *„Bild einfügen“*, *„Handy-Vorschau“*, *„Desktop-Vorschau“*
@@ -1758,9 +1960,9 @@ Im Reiter **„Seiten“** bearbeitest du bestehende Seiten oder legst über **`
 
 ### SEO, Redirects, Rechtstexte & Sitemap
 - Pro Seite lassen sich **Meta-Title**, **Meta-Description** und **OpenGraph-Bild** pflegen.
-- **Redirect-Manager:** Weiterleitungen (`von` → `nach`) direkt im CMSS pflegen.
-- **Rechtstexte:** Impressum und Datenschutz können optional direkt im CMSS (`legalHtml`) bearbeitet werden.
-- **`sitemap.xml`:** Wird beim Speichern im CMSS automatisch aktualisiert.
+- **Redirect-Manager:** Weiterleitungen (`von` → `nach`) direkt in Nordik pflegen.
+- **Rechtstexte:** Impressum und Datenschutz können optional direkt in Nordik (`legalHtml`) bearbeitet werden.
+- **`sitemap.xml`:** Wird beim Speichern in Nordik automatisch aktualisiert.
 
 ---
 
@@ -1792,7 +1994,7 @@ Im Reiter **„Seiten“** bearbeitest du bestehende Seiten oder legst über **`
 
 ## 7. Lizenz & Integritätsschutz
 
-Diese Software unterliegt der **Gamet Studios CMSS Source-Available License** ([`LICENSE`](LICENSE)).  
+Diese Software unterliegt der **Gamet Studios Nordik Source-Available License** ([`LICENSE`](LICENSE)).  
 Der Systemkern ist durch ein **SHA-256-Integritätssiegel** (`includes/integrity.php`, `GS_INTEGRITY_SEAL`) sowie eine **signierte Lizenzprüfung** (`includes/telemetry.php`) geschützt. Veränderungen am geschützten Systemkern oder Umgehungen der Schutzmechanismen führen zur automatischen Deaktivierung der Instanz.
 DOC,
         ];
@@ -1802,7 +2004,7 @@ DOC,
 
         $zip->close();
 
-        $downloadName = 'gs-cmss-blanko-framework-v' . $ver . '-' . date('Y-m-d') . '.zip';
+        $downloadName = 'gs-nordik-blanko-framework-v' . $ver . '-' . date('Y-m-d') . '.zip';
         header('Content-Type: application/zip');
         header('Content-Disposition: attachment; filename="' . $downloadName . '"');
         header('Content-Length: ' . filesize($tmpZip));
@@ -1815,16 +2017,17 @@ DOC,
     // Ohne Login werden KEINERLEI interne CMSS-Daten, Dateilisten, Accounts oder Postfach-Inhalte ausgeliefert!
     if (!$user) {
         $oidcReady = oidc_is_ready();
-        $allowLocal = !$oidcReady || get_setting('oidc_allow_local_fallback', '0') === '1';
+        $allowLocal = gs_is_local_auth_allowed();
         cms_json([
             'ok'        => true,
             'user'      => null,
-            'bootstrap' => (!$oidcReady && $userCount === 0),
+            'bootstrap' => gs_is_bootstrap_allowed(),
             'oidc'      => [
                 'ready'      => $oidcReady,
                 'allowLocal' => $allowLocal,
             ],
             'site'      => ['version' => $siteData['version'] ?? '1.2'],
+            'uiTheme'   => get_setting('nordik_ui_theme', 'default'),
         ]);
     }
 
@@ -1832,6 +2035,7 @@ DOC,
     cms_json([
         'ok'              => true,
         'user'            => $user,
+        'uiTheme'         => get_setting('nordik_ui_theme', 'default'),
         'bootstrap'       => false,
         'masterConsent'   => gs_has_master_consent(),
         'masterConsentAt' => get_setting('gs_master_consent_at', ''),
@@ -1919,6 +2123,12 @@ if ($method === 'POST') {
             cms_json(['ok' => false, 'error' => 'Ungültige oder beschädigte ZIP-Datei.'], 400);
         }
 
+        if ($zip->numFiles > 1500) {
+            $zip->close();
+            @unlink($tmpZip);
+            cms_json(['ok' => false, 'error' => 'ZIP-Archiv enthält zu viele Dateien (ZIP-Bomb-Schutz).'], 413);
+        }
+
         $coreSecret = defined('CMSS_CORE_ZIP_SECRET') ? (string) CMSS_CORE_ZIP_SECRET : '';
         if ($mode === 'core' && $coreSecret !== '') {
             $zip->setPassword($coreSecret);
@@ -1948,12 +2158,78 @@ if ($method === 'POST') {
             }
         }
 
+        // PFLICHT bei Core-Updates: Kryptografische RSA-2048-Signaturprüfung des Datei-Manifests gegen GS_HUB_PUBLIC_KEY!
+        $signedCoreManifest = null;
+        if ($mode === 'core') {
+            if (!function_exists('openssl_verify') || !defined('GS_HUB_PUBLIC_KEY')) {
+                $zip->close();
+                @unlink($tmpZip);
+                cms_json(['ok' => false, 'error' => 'Core-Update abgelehnt: OpenSSL RSA-Verifizierung nicht verfügbar.'], 500);
+            }
+            $sigEntryName = $stripPrefix . 'gs-cmss-core.sig.json';
+            $sigIdx = $zip->locateName($sigEntryName);
+            if ($sigIdx === false && $stripPrefix !== '') {
+                $sigIdx = $zip->locateName('gs-cmss-core.sig.json');
+            }
+            if ($sigIdx === false) {
+                $zip->close();
+                @unlink($tmpZip);
+                cms_json(['ok' => false, 'error' => 'Core-Update abgelehnt: RSA-2048-Signaturmanifest (gs-cmss-core.sig.json) fehlt! Unsignierte Core-ZIPs werden nicht akzeptiert.'], 403);
+            }
+            $sigStat = $zip->statIndex($sigIdx);
+            if ($coreSecret !== '' && is_array($sigStat) && (int) ($sigStat['encryption_method'] ?? 0) === 0) {
+                $zip->close();
+                @unlink($tmpZip);
+                cms_json(['ok' => false, 'error' => 'Core-Update abgelehnt: Unverschlüsseltes Signaturmanifest.'], 403);
+            }
+            $sigRaw = $zip->getFromIndex($sigIdx);
+            $sigObj = is_string($sigRaw) ? json_decode($sigRaw, true) : null;
+            $manifestPayload = (string) ($sigObj['payload'] ?? '');
+            $sigBin = base64_decode((string) ($sigObj['signature'] ?? ''), true);
+            if (
+                $manifestPayload === '' ||
+                $sigBin === false ||
+                @openssl_verify($manifestPayload, $sigBin, GS_HUB_PUBLIC_KEY, OPENSSL_ALGO_SHA256) !== 1
+            ) {
+                $zip->close();
+                @unlink($tmpZip);
+                cms_json(['ok' => false, 'error' => 'Core-Update abgelehnt: RSA-2048-Signatur ungültig! Manipulationsversuch blockiert.'], 403);
+            }
+            $manifestDecoded = json_decode($manifestPayload, true);
+            if (!is_array($manifestDecoded) || ($manifestDecoded['type'] ?? '') !== 'gs-cmss-core-update' || !is_array($manifestDecoded['files'] ?? null)) {
+                $zip->close();
+                @unlink($tmpZip);
+                cms_json(['ok' => false, 'error' => 'Core-Update abgelehnt: Ungültiges Manifest-Format.'], 403);
+            }
+            $signedCoreManifest = $manifestDecoded['files'];
+        }
+
         $allowedPrefixes = ($mode === 'core')
-            ? ['cms/', 'api/', 'includes/', 'assets/js/', 'assets/css/', 'tools/', 'admin/', '.htaccess']
+            ? ['cms/', 'api/', 'includes/', 'assets/js/', 'assets/css/', 'tools/', 'admin/', '.htaccess', 'assets/.htaccess', 'data/.htaccess', 'storage/.htaccess']
             : ['data/', 'assets/images/', 'assets/icons/', 'storage/'];
 
+        $totalBytesExtracted = 0;
+        $maxTotalBytes = 250 * 1024 * 1024;
         $extractedCount = 0;
+
+        cms_create_snapshot(current_user(), 'Vor ZIP-Import (' . $mode . ')');
+
         for ($i = 0; $i < $zip->numFiles; $i++) {
+            $stat = $zip->statIndex($i);
+            if (!is_array($stat)) {
+                continue;
+            }
+            // Symlinks in ZIP-Archiven strikt ablehnen
+            if ((($stat['opsys'] ?? -1) === ZipArchive::OPSYS_UNIX) && (((($stat['external_attributes'] ?? 0) >> 16) & 0170000) === 0120000)) {
+                continue;
+            }
+            $entrySize = (int) ($stat['size'] ?? 0);
+            if ($entrySize < 0 || ($totalBytesExtracted + $entrySize) > $maxTotalBytes) {
+                $zip->close();
+                @unlink($tmpZip);
+                cms_json(['ok' => false, 'error' => 'ZIP-Entpacklimit (250 MB) überschritten.'], 413);
+            }
+
             $rawName = str_replace('\\', '/', (string) $zip->getNameIndex($i));
             if ($stripPrefix !== '' && str_starts_with($rawName, $stripPrefix)) {
                 $relPath = substr($rawName, strlen($stripPrefix));
@@ -1962,8 +2238,19 @@ if ($method === 'POST') {
             }
             $relPath = ltrim($relPath, '/');
 
-            // Ordner-Einträge und Path-Traversal überspringen
-            if ($relPath === '' || str_ends_with($relPath, '/') || str_contains($relPath, '..')) {
+            // Ordner-Einträge, Null-Bytes, Konfliktdateien und Path-Traversal überspringen
+            if (
+                $relPath === '' ||
+                str_ends_with($relPath, '/') ||
+                str_contains($relPath, '..') ||
+                preg_match('/[\x00-\x1F]/', $relPath) ||
+                stripos($relPath, 'conflicted copy') !== false ||
+                str_starts_with($relPath, 'control/')
+            ) {
+                continue;
+            }
+
+            if ($mode === 'core' && in_array($relPath, ['gs-cmss-core.json', 'gs-cmss-core.sig.json', 'includes/config.php'], true)) {
                 continue;
             }
 
@@ -1978,52 +2265,133 @@ if ($method === 'POST') {
                 continue;
             }
 
-            // Niemals .htaccess im Root überschreiben, falls im Full-Backup
-            if ($mode === 'full' && str_ends_with($relPath, '.htaccess')) {
-                continue;
+            // Im Full-Backup STRIKTE Whitelist pro Zielordner (KEINE PHP-/Skript-/Server-Konfig-Dateien möglich!)
+            $fullExt = strtolower(pathinfo($relPath, PATHINFO_EXTENSION));
+            $baseFile = basename($relPath);
+            if ($mode === 'full') {
+                if (
+                    preg_match('/\.(php[0-9]?|phtml|phar|inc|cgi|pl|py|sh|asp|aspx|jsp|shtml|htaccess|ini|pem|key)(\.|$)/i', $baseFile) ||
+                    (str_starts_with($baseFile, '.') && !str_starts_with($relPath, 'storage/'))
+                ) {
+                    continue;
+                }
+                if (str_starts_with($relPath, 'data/')) {
+                    if (!in_array($fullExt, ['json', 'md'], true)) {
+                        continue;
+                    }
+                    if ($fullExt === 'md' && !preg_match('#^data/journal/(de|en)/[a-z0-9_-]+\.md$#', $relPath)) {
+                        continue;
+                    }
+                } elseif (str_starts_with($relPath, 'assets/images/') || str_starts_with($relPath, 'assets/icons/')) {
+                    if (!in_array($fullExt, ['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg', 'ico', 'mp4', 'webm', 'mov'], true)) {
+                        continue;
+                    }
+                } elseif (str_starts_with($relPath, 'storage/')) {
+                    $isSqlite = str_ends_with($relPath, '.sqlite') && substr_count($relPath, '/') === 1;
+                    $isSnap = (bool) preg_match('#^storage/snapshots/\.ht_snap_[a-zA-Z0-9_-]+\.json$#', $relPath);
+                    if (!$isSqlite && !$isSnap) {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
             }
 
-            $destPath = $root . '/' . $relPath;
-            $destDir = dirname($destPath);
-            if (!is_dir($destDir)) {
-                mkdir($destDir, 0755, true);
-            }
-
-            // Bei Datenbank-Import aus einem Backup direkt auf den aktiven DB_PATH schreiben
-            if ($mode === 'full' && str_starts_with($relPath, 'storage/') && str_ends_with($relPath, '.sqlite')) {
-                $destPath = DB_PATH;
-                @unlink(DB_PATH . '-wal');
-                @unlink(DB_PATH . '-shm');
-            }
-
-            if ($mode === 'core' && $coreSecret !== '') {
-                $stat = $zip->statIndex($i);
-                if (is_array($stat) && (int) ($stat['encryption_method'] ?? 0) === 0) {
+            if ($mode === 'core') {
+                if ($coreSecret !== '' && (int) ($stat['encryption_method'] ?? 0) === 0) {
                     $zip->close();
                     @unlink($tmpZip);
                     cms_json(['ok' => false, 'error' => 'Core-Update abgelehnt: Nur verschlüsselte Core-Update-ZIPs sind erlaubt.'], 403);
                 }
+                if (!isset($signedCoreManifest[$relPath])) {
+                    $zip->close();
+                    @unlink($tmpZip);
+                    cms_json(['ok' => false, 'error' => 'Core-Update abgelehnt: Nicht signierte Datei im Archiv (' . $relPath . ').'], 403);
+                }
             }
 
             $stream = $zip->getStream($zip->getNameIndex($i));
-            if (!$stream && $mode === 'core') {
+            if (!$stream) {
+                if ($mode === 'core') {
+                    $zip->close();
+                    @unlink($tmpZip);
+                    cms_json(['ok' => false, 'error' => 'Core-Update konnte nicht entschlüsselt werden (falsches Master-Passwort oder manipulierte ZIP).'], 403);
+                }
+                continue;
+            }
+
+            $stageFile = STORAGE_DIR . '/.ht_stage_' . bin2hex(random_bytes(8)) . '.tmp';
+            $out = @fopen($stageFile, 'wb');
+            if (!$out) {
+                fclose($stream);
+                continue;
+            }
+            $copied = stream_copy_to_stream($stream, $out);
+            fclose($out);
+            fclose($stream);
+            @chmod($stageFile, 0600);
+
+            if ($copied === false || ($totalBytesExtracted + $copied) > $maxTotalBytes) {
+                @unlink($stageFile);
                 $zip->close();
                 @unlink($tmpZip);
-                cms_json(['ok' => false, 'error' => 'Core-Update konnte nicht entschlüsselt werden (falsches Master-Passwort oder manipulierte ZIP).'], 403);
+                cms_json(['ok' => false, 'error' => 'ZIP-Entpacklimit überschritten.'], 413);
             }
-            if ($stream) {
-                $out = fopen($destPath, 'wb');
-                if ($out) {
-                    stream_copy_to_stream($stream, $out);
-                    fclose($out);
-                    if (str_ends_with($destPath, '.sqlite')) {
-                        @chmod($destPath, 0644);
-                    } else {
-                        @chmod($destPath, 0644);
-                    }
-                    $extractedCount++;
+            $totalBytesExtracted += $copied;
+
+            if ($mode === 'core') {
+                $actualHash = (string) hash_file('sha256', $stageFile);
+                if (!hash_equals((string) $signedCoreManifest[$relPath], $actualHash)) {
+                    @unlink($stageFile);
+                    $zip->close();
+                    @unlink($tmpZip);
+                    cms_json(['ok' => false, 'error' => 'Core-Update abgelehnt: SHA-256-Hashabweichung bei ' . $relPath . '!'], 403);
                 }
-                fclose($stream);
+            } else {
+                if (str_starts_with($relPath, 'data/')) {
+                    if (cms_file_contains_executable_payload($stageFile)) {
+                        @unlink($stageFile);
+                        continue;
+                    }
+                    if ($fullExt === 'json' && json_decode((string) file_get_contents($stageFile), true) === null && json_last_error() !== JSON_ERROR_NONE) {
+                        @unlink($stageFile);
+                        continue;
+                    }
+                } elseif (str_starts_with($relPath, 'assets/')) {
+                    if (cms_validate_and_sanitize_media($stageFile, $fullExt) !== null) {
+                        @unlink($stageFile);
+                        continue;
+                    }
+                } elseif (str_starts_with($relPath, 'storage/') && str_ends_with($relPath, '.sqlite')) {
+                    $hdr = (string) @file_get_contents($stageFile, false, null, 0, 16);
+                    if ($hdr !== "SQLite format 3\0") {
+                        @unlink($stageFile);
+                        continue;
+                    }
+                } elseif (str_starts_with($relPath, 'storage/snapshots/')) {
+                    if (cms_file_contains_executable_payload($stageFile) || !is_array(json_decode((string) file_get_contents($stageFile), true))) {
+                        @unlink($stageFile);
+                        continue;
+                    }
+                }
+            }
+
+            $destPath = $root . '/' . $relPath;
+            $isStorageFile = str_starts_with($relPath, 'storage/');
+            if ($mode === 'full' && $isStorageFile && str_ends_with($relPath, '.sqlite')) {
+                $destPath = DB_PATH;
+                @unlink(DB_PATH . '-wal');
+                @unlink(DB_PATH . '-shm');
+            }
+            $destDir = dirname($destPath);
+            if (!is_dir($destDir)) {
+                mkdir($destDir, $isStorageFile ? 0700 : 0755, true);
+            }
+            if (@rename($stageFile, $destPath)) {
+                @chmod($destPath, $isStorageFile ? 0600 : 0644);
+                $extractedCount++;
+            } else {
+                @unlink($stageFile);
             }
         }
 
@@ -2081,6 +2449,7 @@ if ($method === 'POST') {
         }
 
         $safeBase = preg_replace('/[^a-z0-9_-]+/i', '_', pathinfo($origName, PATHINFO_FILENAME)) ?: 'media';
+        $safeBase = substr($safeBase, 0, 80);
         $fileName = strtolower($safeBase) . '.' . $ext;
         $relDir = ($folder === 'icons') ? '/assets/icons' : ('/assets/images/' . $folder);
         $targetDir = $root . $relDir;
@@ -2088,6 +2457,9 @@ if ($method === 'POST') {
             mkdir($targetDir, 0755, true);
         }
         $dest = $targetDir . '/' . $fileName;
+
+        $stageKey = hash('sha256', (session_id() ?: 'anon') . '|' . $folder . '|' . $fileName);
+        $stageFile = STORAGE_DIR . '/.ht_chunk_' . substr($stageKey, 0, 24) . '.part';
 
         if (!empty($_FILES['chunk']['tmp_name']) && is_uploaded_file($_FILES['chunk']['tmp_name'])) {
             $chunkData = file_get_contents($_FILES['chunk']['tmp_name']);
@@ -2097,15 +2469,29 @@ if ($method === 'POST') {
         if ($chunkData === false) {
             cms_json(['ok' => false, 'error' => 'Chunk konnte nicht gelesen werden.'], 400);
         }
+        if ($chunkIndex > 0 && is_file($stageFile) && ((int) filesize($stageFile) + strlen($chunkData)) > 64 * 1024 * 1024) {
+            @unlink($stageFile);
+            cms_json(['ok' => false, 'error' => 'Upload überschreitet das Größenlimit (max. 64 MB).'], 413);
+        }
 
         $flags = ($chunkIndex === 0) ? LOCK_EX : (FILE_APPEND | LOCK_EX);
-        if (file_put_contents($dest, $chunkData, $flags) === false) {
-            cms_json(['ok' => false, 'error' => 'Datei konnte nicht geschrieben werden.'], 500);
+        if (file_put_contents($stageFile, $chunkData, $flags) === false) {
+            cms_json(['ok' => false, 'error' => 'Datei-Chunk konnte nicht zwischengespeichert werden.'], 500);
         }
+        @chmod($stageFile, 0600);
 
         $isDone = ($chunkIndex + 1) >= $totalChunks;
         $finalUrl = $relDir . '/' . $fileName;
         if ($isDone) {
+            $valErr = cms_validate_and_sanitize_media($stageFile, $ext);
+            if ($valErr !== null) {
+                @unlink($stageFile);
+                cms_json(['ok' => false, 'error' => $valErr], 415);
+            }
+            if (!@rename($stageFile, $dest)) {
+                @unlink($stageFile);
+                cms_json(['ok' => false, 'error' => 'Datei konnte nicht ins Zielverzeichnis übernommen werden.'], 500);
+            }
             @chmod($dest, 0644);
             $converted = cms_maybe_convert_webp($dest, $folder);
             $finalUrl = $relDir . '/' . basename($converted);
@@ -2141,14 +2527,29 @@ if ($method === 'POST') {
             cms_json(['ok' => false, 'error' => 'Ungültiges Dateiformat. Erlaubt sind Bilder und Videos (mp4/webm/mov).'], 415);
         }
         $safeBase = preg_replace('/[^a-z0-9_-]+/i', '_', pathinfo($origName, PATHINFO_FILENAME)) ?: 'image';
+        $safeBase = substr($safeBase, 0, 80);
         $fileName = strtolower($safeBase) . '.' . $ext;
         $targetDir = $root . '/assets/images/' . $folder;
         if (!is_dir($targetDir)) {
-            mkdir($targetDir, 0775, true);
+            mkdir($targetDir, 0755, true);
+        }
+        if (empty($_FILES['file']['tmp_name']) || !is_uploaded_file($_FILES['file']['tmp_name'])) {
+            cms_json(['ok' => false, 'error' => 'Ungültiger Upload.'], 400);
+        }
+        $stageFile = STORAGE_DIR . '/.ht_up_' . bin2hex(random_bytes(8)) . '.part';
+        if (!move_uploaded_file($_FILES['file']['tmp_name'], $stageFile)) {
+            cms_json(['ok' => false, 'error' => 'Datei konnte nicht gespeichert werden.'], 500);
+        }
+        @chmod($stageFile, 0600);
+        $valErr = cms_validate_and_sanitize_media($stageFile, $ext);
+        if ($valErr !== null) {
+            @unlink($stageFile);
+            cms_json(['ok' => false, 'error' => $valErr], 415);
         }
         $dest = $targetDir . '/' . $fileName;
-        if (!move_uploaded_file($_FILES['file']['tmp_name'], $dest)) {
-            cms_json(['ok' => false, 'error' => 'Datei konnte nicht gespeichert werden.'], 500);
+        if (!@rename($stageFile, $dest)) {
+            @unlink($stageFile);
+            cms_json(['ok' => false, 'error' => 'Datei konnte nicht übernommen werden.'], 500);
         }
         @chmod($dest, 0644);
         $converted = cms_maybe_convert_webp($dest, $folder);
@@ -2179,6 +2580,9 @@ if ($method === 'POST') {
     $action = $input['action'] ?? '';
 
     if ($action === 'forgot_password') {
+        if (!gs_is_local_auth_allowed()) {
+            cms_json(['ok' => false, 'error' => 'Lokaler Passwort-Reset ist deaktiviert. Bitte über Authentik SSO anmelden.'], 403);
+        }
         if (!gs_rate_limit('forgot_pw_ip', 3, 900)) {
             cms_json(['ok' => false, 'error' => 'Zu viele Passwort-Reset-Anfragen. Bitte warte 15 Minuten.'], 429);
         }
@@ -2193,6 +2597,8 @@ if ($method === 'POST') {
         $stmt->execute([':email' => $email]);
         $uRow = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($uRow) {
+            $pdo->prepare('UPDATE password_resets SET used_at = :ts WHERE user_id = :uid AND used_at IS NULL')
+                ->execute([':ts' => date('c'), ':uid' => (int) $uRow['id']]);
             $token = bin2hex(random_bytes(24));
             $pdo->prepare(
                 'INSERT INTO password_resets (user_id, token_hash, expires_at, created_at)
@@ -2203,14 +2609,13 @@ if ($method === 'POST') {
                 ':exp' => time() + 1800,
                 ':ts'  => date('c'),
             ]);
-            $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
-            $baseUrl = ($isHttps ? 'https://' : 'http://') . ($_SERVER['HTTP_HOST'] ?? 'localhost');
+            $baseUrl = function_exists('gs_trusted_base_url') ? gs_trusted_base_url() : 'http://localhost';
             $resetUrl = $baseUrl . '/cms/?reset_token=' . urlencode($token);
             $html = '<p>Hallo ' . htmlspecialchars((string) $uRow['name'], ENT_QUOTES) . ',</p>'
-                  . '<p>für deinen CMSS-Team-Zugang wurde ein Passwort-Reset angefordert.</p>'
+                  . '<p>für deinen Nordik-Team-Zugang wurde ein Passwort-Reset angefordert.</p>'
                   . '<p><a href="' . htmlspecialchars($resetUrl, ENT_QUOTES) . '">Passwort jetzt zurücksetzen (30 Minuten gültig)</a></p>'
                   . '<p>Oder kopiere diesen Code ins Reset-Feld: <code>' . htmlspecialchars($token, ENT_QUOTES) . '</code></p>';
-            $sent = gs_mail((string) $uRow['email'], 'Gamet Studios CMSS — Passwort zurücksetzen', $html, ['from' => 'noreply@gametstudios.media']);
+            $sent = gs_mail((string) $uRow['email'], 'Gamet Studios Nordik — Passwort zurücksetzen', $html, ['from' => 'noreply@gametstudios.media']);
             if (!$sent) {
                 gs_log_error('mail', 'Passwort-Reset-E-Mail konnte nicht versendet werden (SMTP prüfen)', ['email' => $email], 'warn');
             }
@@ -2219,13 +2624,19 @@ if ($method === 'POST') {
     }
 
     if ($action === 'reset_password') {
+        if (!gs_is_local_auth_allowed()) {
+            cms_json(['ok' => false, 'error' => 'Lokaler Passwort-Reset ist deaktiviert. Bitte über Authentik SSO anmelden.'], 403);
+        }
         if (!gs_rate_limit('reset_pw_ip', 5, 900)) {
             cms_json(['ok' => false, 'error' => 'Zu viele Reset-Versuche. Bitte warte 15 Minuten.'], 429);
         }
         $token = trim((string) ($input['token'] ?? ''));
         $newPw = (string) ($input['password'] ?? '');
-        if ($token === '' || strlen($newPw) < 8) {
-            cms_json(['ok' => false, 'error' => 'Ungültiger Code oder Passwort zu kurz (mind. 8 Zeichen).'], 422);
+        if ($token === '') {
+            cms_json(['ok' => false, 'error' => 'Ungültiger Reset-Code.'], 422);
+        }
+        if ($pwErr = gs_validate_password_strength($newPw)) {
+            cms_json(['ok' => false, 'error' => $pwErr], 422);
         }
         $stmt = $pdo->prepare(
             'SELECT id, user_id, expires_at, used_at FROM password_resets WHERE token_hash = :th LIMIT 1'
@@ -2236,39 +2647,50 @@ if ($method === 'POST') {
             cms_json(['ok' => false, 'error' => 'Reset-Code ist ungültig oder abgelaufen.'], 400);
         }
         $pdo->prepare('UPDATE users SET password_hash = :h WHERE id = :uid')->execute([
-            ':h'   => password_hash($newPw, PASSWORD_DEFAULT),
+            ':h'   => password_hash($newPw, gs_password_algo()),
             ':uid' => (int) $row['user_id'],
         ]);
-        $pdo->prepare('UPDATE password_resets SET used_at = :ts WHERE id = :id')->execute([
-            ':ts' => date('c'),
-            ':id' => (int) $row['id'],
+        $pdo->prepare('UPDATE password_resets SET used_at = :ts WHERE user_id = :uid AND used_at IS NULL')->execute([
+            ':ts'  => date('c'),
+            ':uid' => (int) $row['user_id'],
+        ]);
+        $pdo->prepare('UPDATE user_sessions SET revoked_at = :ts WHERE user_id = :uid AND revoked_at IS NULL')->execute([
+            ':ts'  => date('c'),
+            ':uid' => (int) $row['user_id'],
         ]);
         cms_json(['ok' => true]);
     }
 
-    // Bootstrap: Ersten Account für eine frisch aufgesetzte Framework-Webseite anlegen (wenn 0 Accounts existieren)
+    // Bootstrap: Ersten Account für eine frisch aufgesetzte Framework-Webseite anlegen (strikter Einweg-Schutz über gs_is_bootstrap_allowed)
     if ($action === 'bootstrap_first_user') {
-        $userCount = (int) $pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
-        if ($userCount > 0) {
-            cms_json(['ok' => false, 'error' => 'Es existiert bereits mindestens ein Account.'], 403);
+        if (!gs_rate_limit('bootstrap_first_user', 5, 900)) {
+            cms_json(['ok' => false, 'error' => 'Zu viele Versuche. Bitte warte 15 Minuten.'], 429);
+        }
+        if (!gs_is_bootstrap_allowed()) {
+            cms_json(['ok' => false, 'error' => 'Erst-Einrichtung ist gesperrt. Es existiert bereits eine aktive Konfiguration oder Authentik SSO.'], 403);
         }
         $name = trim((string) ($input['name'] ?? ''));
-        $email = trim((string) ($input['email'] ?? ''));
+        $email = strtolower(trim((string) ($input['email'] ?? '')));
         $password = (string) ($input['password'] ?? '');
-        if ($name === '' || $email === '' || strlen($password) < 8) {
-            cms_json(['ok' => false, 'error' => 'Bitte Name, E-Mail und ein Passwort mit mindestens 8 Zeichen angeben.'], 422);
+        if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            cms_json(['ok' => false, 'error' => 'Bitte einen Namen und eine gültige E-Mail-Adresse angeben.'], 422);
+        }
+        if ($pwErr = gs_validate_password_strength($password)) {
+            cms_json(['ok' => false, 'error' => $pwErr], 422);
         }
         $stmt = $pdo->prepare('INSERT INTO users (name, email, password_hash, role, created_at) VALUES (:name, :email, :hash, :role, :created_at)');
         $stmt->execute([
-            ':name'       => $name,
+            ':name'       => mb_substr($name, 0, 120),
             ':email'      => $email,
-            ':hash'       => password_hash($password, PASSWORD_DEFAULT),
+            ':hash'       => password_hash($password, gs_password_algo()),
             ':role'       => 'admin',
             ':created_at' => date('c'),
         ]);
         $newId = (int) $pdo->lastInsertId();
+        set_setting('gs_bootstrap_locked', '1');
         $user = ['id' => $newId, 'name' => $name, 'email' => $email, 'role' => 'admin'];
         login($user);
+        cms_safe_log_audit($user, 'bootstrap_admin', 'Initialer Admin-Account eingerichtet');
         $sessionUser = current_user();
         $csrf = csrf_token();
         session_write_close();
@@ -2285,19 +2707,24 @@ if ($method === 'POST') {
     }
 
     if ($action === 'login') {
-        if (oidc_is_ready() && get_setting('oidc_allow_local_fallback', '0') !== '1') {
+        if (!gs_is_local_auth_allowed()) {
             cms_json(['ok' => false, 'error' => 'Lokaler Login ist deaktiviert. Bitte über Authentik anmelden.'], 403);
         }
         $clientIp = (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
-        if (!check_login_rate_limit($clientIp)) {
+        $email = strtolower(trim((string) ($input['email'] ?? '')));
+        $password = (string) ($input['password'] ?? '');
+        $acctKey = 'acct:' . $email;
+        if (!check_login_rate_limit($clientIp) || ($email !== '' && !check_login_rate_limit($acctKey, 8))) {
             cms_json(['ok' => false, 'error' => 'Zu viele fehlgeschlagene Anmeldeversuche. Bitte warte 15 Minuten.'], 429);
         }
-        $email = trim((string) ($input['email'] ?? ''));
-        $password = (string) ($input['password'] ?? '');
-        $stmt = $pdo->prepare('SELECT * FROM users WHERE email = :email LIMIT 1');
+        $stmt = $pdo->prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(:email) LIMIT 1');
         $stmt->execute([':email' => $email]);
         $user = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($user && password_verify($password, $user['password_hash'])) {
+
+        $dummyHash = '$2y$12$012345678901234567890uQ8yA2xK5mP7vN4wR9zT1bC3dE6fG8hI';
+        $validPw = strlen($password) <= 256 && password_verify($password, $user ? (string) $user['password_hash'] : $dummyHash) && $user !== false;
+
+        if ($validPw) {
             if ((int) ($user['totp_enabled'] ?? 0) === 1 && ($user['totp_secret'] ?? '') !== '') {
                 $totpCode = trim((string) ($input['totp_code'] ?? ''));
                 if ($totpCode === '') {
@@ -2309,6 +2736,7 @@ if ($method === 'POST') {
                 }
                 if (!gs_totp_verify((string) $user['totp_secret'], $totpCode, 1)) {
                     record_failed_login($clientIp);
+                    record_failed_login($acctKey);
                     cms_json([
                         'ok'            => false,
                         'totp_required' => true,
@@ -2317,7 +2745,14 @@ if ($method === 'POST') {
                 }
             }
             clear_failed_logins($clientIp);
+            clear_failed_logins($acctKey);
+            $algo = gs_password_algo();
+            if (password_needs_rehash((string) $user['password_hash'], $algo)) {
+                $pdo->prepare('UPDATE users SET password_hash = :h WHERE id = :id')
+                    ->execute([':h' => password_hash($password, $algo), ':id' => (int) $user['id']]);
+            }
             login($user);
+            cms_safe_log_audit(current_user(), 'local_login', 'Lokaler Login (/cms)');
             cms_json([
                 'ok'   => true,
                 'user' => current_user(),
@@ -2325,6 +2760,9 @@ if ($method === 'POST') {
             ]);
         }
         record_failed_login($clientIp);
+        if ($email !== '') {
+            record_failed_login($acctKey);
+        }
         cms_json(['ok' => false, 'error' => 'E-Mail oder Passwort falsch.'], 401);
     }
 
@@ -2453,17 +2891,36 @@ if ($method === 'POST') {
             @unlink($tmpZip);
             cms_json(['ok' => false, 'error' => 'Heruntergeladene Core-Update-ZIP ist beschädigt.'], 400);
         }
-        $coreSecret = defined('GS_CORE_UPDATE_SECRET') ? (string) GS_CORE_UPDATE_SECRET : '';
+        $coreSecret = defined('CMSS_CORE_ZIP_SECRET')
+            ? (string) CMSS_CORE_ZIP_SECRET
+            : (defined('GS_CORE_UPDATE_SECRET') ? (string) GS_CORE_UPDATE_SECRET : '');
         if ($coreSecret !== '') {
             $zip->setPassword($coreSecret);
         }
+        if ($zip->numFiles > 1500) {
+            $zip->close();
+            @unlink($tmpZip);
+            cms_json(['ok' => false, 'error' => 'Remote-Update abgelehnt: Zu viele Dateien im Archiv.'], 413);
+        }
 
         cms_create_snapshot(current_user(), 'Vor Remote-Core-Update');
-        $allowedPrefixes = ['cms/', 'api/', 'includes/', 'assets/js/', 'assets/css/', 'tools/', 'admin/', '.htaccess'];
+        $allowedPrefixes = ['cms/', 'api/', 'includes/', 'assets/js/', 'assets/css/', 'tools/', 'admin/', '.htaccess', 'assets/.htaccess', 'data/.htaccess', 'storage/.htaccess'];
         $extractedCount = 0;
         for ($i = 0; $i < $zip->numFiles; $i++) {
+            $stat = $zip->statIndex($i);
+            if (is_array($stat) && (($stat['opsys'] ?? -1) === ZipArchive::OPSYS_UNIX) && (((($stat['external_attributes'] ?? 0) >> 16) & 0170000) === 0120000)) {
+                continue;
+            }
             $relPath = ltrim(str_replace('\\', '/', (string) $zip->getNameIndex($i)), '/');
-            if ($relPath === '' || str_ends_with($relPath, '/') || str_contains($relPath, '..') || $relPath === 'includes/config.php') {
+            if (
+                $relPath === '' ||
+                str_ends_with($relPath, '/') ||
+                str_contains($relPath, '..') ||
+                preg_match('/[\x00-\x1F]/', $relPath) ||
+                stripos($relPath, 'conflicted copy') !== false ||
+                str_starts_with($relPath, 'control/') ||
+                in_array($relPath, ['includes/config.php', 'gs-cmss-core.json', 'gs-cmss-core.sig.json'], true)
+            ) {
                 continue;
             }
             $isAllowed = false;
@@ -2526,12 +2983,43 @@ if ($method === 'POST') {
             cms_json(['ok' => false, 'error' => 'Speichern blockiert: Instanz deaktiviert.'], 403);
         }
         cms_create_snapshot(current_user(), 'Vor Speichern');
+        if (!is_admin()) {
+            $rawSaveCheck = (string) json_encode([
+                $input['site'] ?? null,
+                $input['pagesDe'] ?? null,
+                $input['pagesEn'] ?? null,
+                $input['projectsDe'] ?? null,
+                $input['projectsEn'] ?? null,
+                $input['membersDe'] ?? null,
+                $input['membersEn'] ?? null,
+                $input['journal'] ?? null,
+            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if (preg_match('/<\s*script\b|javascript\s*:|\bon[a-z]+\s*=/i', $rawSaveCheck)) {
+                cms_json(['ok' => false, 'error' => 'Aus Sicherheitsgründen dürfen Editoren keinen aktiven Skript-Code (<script>, javascript:, Event-Handler) speichern.'], 403);
+            }
+        }
         if (isset($input['site']) && is_array($input['site'])) {
             if (!is_admin()) {
                 $existingSite = cms_read_json('data/site.json');
-                if (isset($existingSite['version'])) {
-                    $input['site']['version'] = $existingSite['version'];
+                foreach (['version', 'redirects', 'maintenance'] as $adminOnlySiteKey) {
+                    if (array_key_exists($adminOnlySiteKey, $existingSite)) {
+                        $input['site'][$adminOnlySiteKey] = $existingSite[$adminOnlySiteKey];
+                    } else {
+                        unset($input['site'][$adminOnlySiteKey]);
+                    }
                 }
+            } elseif (isset($input['site']['redirects']) && is_array($input['site']['redirects'])) {
+                $cleanRedirects = [];
+                foreach ($input['site']['redirects'] as $rRule) {
+                    if (!is_array($rRule)) {
+                        continue;
+                    }
+                    $rTo = trim((string) ($rRule['to'] ?? ''));
+                    if ($rTo !== '' && ((str_starts_with($rTo, '/') && !str_starts_with($rTo, '//')) || preg_match('#^https?://#i', $rTo)) && !preg_match('/[\r\n\0]/', $rTo)) {
+                        $cleanRedirects[] = $rRule;
+                    }
+                }
+                $input['site']['redirects'] = $cleanRedirects;
             }
             cms_write_json('data/site.json', $input['site']);
         }
@@ -2547,7 +3035,6 @@ if ($method === 'POST') {
                 ], 429);
             }
             cms_write_json('data/layout.json', $input['layout']);
-            // Falls neue Seiten im CMS angelegt wurden, automatisch die passenden HTML-Shells erzeugen
             $brandName = $input['site']['brand']['name'] ?? 'Gamet Studios';
             foreach (($input['layout']['pages'] ?? []) as $pKey => $pCfg) {
                 foreach ([['lang' => 'de', 'path' => $pCfg['pathDe'] ?? ''], ['lang' => 'en', 'path' => $pCfg['pathEn'] ?? '']] as $loc) {
@@ -2555,11 +3042,14 @@ if ($method === 'POST') {
                     if ($p === '' || $p === 'de' || $p === 'en') {
                         continue;
                     }
+                    if (str_contains($p, '..') || !preg_match('#^(de|en)/[a-z0-9][a-z0-9/-]{0,80}$#', $p)) {
+                        continue;
+                    }
                     $htmlFile = $root . '/' . $p . '.html';
                     if (!is_file($htmlFile)) {
                         $dir = dirname($htmlFile);
                         if (!is_dir($dir)) {
-                            mkdir($dir, 0775, true);
+                            mkdir($dir, 0755, true);
                         }
                         $title = htmlspecialchars(($pCfg['label'] ?? $pKey) . ' - ' . $brandName, ENT_QUOTES);
                         $shell = "<!doctype html>\n<html lang=\"{$loc['lang']}\" data-theme=\"dark\">\n<head>\n  <meta charset=\"utf-8\" />\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\" />\n  <title>{$title}</title>\n  <link rel=\"icon\" type=\"image/png\" href=\"/assets/icons/favicon.png\" />\n  <link rel=\"stylesheet\" href=\"/assets/css/fonts.css\" />\n  <link rel=\"stylesheet\" href=\"/assets/css/tokens.css\" />\n  <link rel=\"stylesheet\" href=\"/assets/css/reset.css\" />\n  <link rel=\"stylesheet\" href=\"/assets/css/base.css\" />\n  <link rel=\"stylesheet\" href=\"/assets/css/utilities.css\" />\n  <link rel=\"stylesheet\" href=\"/assets/css/components.css\" />\n  <script type=\"text/plain\" data-gs-src=\"https://cdn.jsdelivr.net/npm/@studio-freight/lenis@1.0.42/dist/lenis.min.js\"></script>\n  <script type=\"text/plain\" data-gs-src=\"https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js\"></script>\n  <script type=\"text/plain\" data-gs-src=\"https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/ScrollTrigger.min.js\"></script>\n  <script type=\"module\" src=\"/assets/js/main.js\"></script>\n</head>\n<body>\n  <a class=\"skip-link\" href=\"#main\">Skip</a>\n  <gs-header></gs-header>\n  <main id=\"main\"></main>\n  <gs-footer></gs-footer>\n  <gs-cookie-banner></gs-cookie-banner>\n</body>\n</html>\n";
@@ -2588,9 +3078,16 @@ if ($method === 'POST') {
         }
         if (is_admin() && isset($input['systemSettings']) && is_array($input['systemSettings'])) {
             $s = $input['systemSettings'];
-            foreach (['discord_webhook_url', 'discord_role_id', 'site_url', 'turnstile_site_key', 'turnstile_secret_key', 'cloud_core_url', 'smtp_host', 'smtp_port', 'smtp_encryption', 'smtp_user', 'smtp_from', 'dsgvo_retention_days', 'dsgvo_mode'] as $sk) {
+            foreach (['discord_webhook_url', 'discord_role_id', 'site_url', 'turnstile_site_key', 'cloud_core_url', 'smtp_host', 'smtp_port', 'smtp_encryption', 'smtp_user', 'smtp_from', 'dsgvo_retention_days', 'dsgvo_mode', 'nordik_ui_theme'] as $sk) {
                 if (array_key_exists($sk, $s)) {
                     set_setting($sk, (string) $s[$sk]);
+                }
+            }
+            if (array_key_exists('turnstile_secret_key', $s)) {
+                $tsVal = trim((string) $s['turnstile_secret_key']);
+                $tsSite = trim((string) ($s['turnstile_site_key'] ?? get_setting('turnstile_site_key', '')));
+                if ($tsVal !== '' || $tsSite === '') {
+                    set_setting('turnstile_secret_key', $tsVal);
                 }
             }
             if (!empty($s['gemini_api_key'])) {
@@ -2685,7 +3182,7 @@ if ($method === 'POST') {
                 $curJournal = cms_load_journal_posts();
             }
 
-            // 2. Fehlende/leere EN-Projekte aus DE übertragen
+            // 2. Fehlende, leere oder noch unübersetzte EN-Projekte aus DE übertragen
             if (!empty($curProjDe['items']) && is_array($curProjDe['items'])) {
                 if (!isset($curProjEn['items']) || !is_array($curProjEn['items'])) {
                     $curProjEn['items'] = [];
@@ -2696,7 +3193,7 @@ if ($method === 'POST') {
                         $enBySlug[(string) $ep['slug']] = $idx;
                     }
                 }
-                $trBudget = 2;
+                $trBudget = 3;
                 $enChanged = false;
                 foreach ($curProjDe['items'] as $dp) {
                     if ($trBudget <= 0 || empty($dp['slug'])) {
@@ -2704,7 +3201,25 @@ if ($method === 'POST') {
                     }
                     $slug = (string) $dp['slug'];
                     $hasIdx = $enBySlug[$slug] ?? null;
-                    $needTr = ($hasIdx === null) || (trim((string) ($curProjEn['items'][$hasIdx]['summary'] ?? '')) === '');
+                    $deTagline = trim((string) ($dp['tagline'] ?? ''));
+                    $deTitle = trim((string) ($dp['title'] ?? ''));
+
+                    $needTr = false;
+                    if ($hasIdx === null) {
+                        $needTr = true;
+                    } else {
+                        $ep = $curProjEn['items'][$hasIdx];
+                        $enTagline = trim((string) ($ep['tagline'] ?? ''));
+                        $enTitle = trim((string) ($ep['title'] ?? ''));
+                        // Übersetzen wenn EN leer ist ODER noch 1:1 der deutsche Klon drinsteht
+                        if (
+                            ($deTagline !== '' && ($enTagline === '' || $enTagline === $deTagline)) ||
+                            ($deTitle !== '' && $enTitle === '')
+                        ) {
+                            $needTr = true;
+                        }
+                    }
+
                     if ($needTr) {
                         $tr = gs_gemini_translate_project($dp);
                         if ($tr) {
@@ -2712,16 +3227,46 @@ if ($method === 'POST') {
                                 $clone = $dp;
                                 $clone['title'] = $tr['title'];
                                 $clone['tagline'] = $tr['tagline'];
-                                $clone['summary'] = $tr['summary'];
+                                if ($tr['tags'] !== []) {
+                                    $clone['tags'] = $tr['tags'];
+                                }
+                                if ($tr['status'] !== '') {
+                                    $clone['status'] = $tr['status'];
+                                }
+                                if ($tr['role'] !== '') {
+                                    $clone['role'] = $tr['role'];
+                                }
+                                if ($tr['body'] !== []) {
+                                    $clone['body'] = $tr['body'];
+                                }
+                                if (isset($dp['summary']) && $tr['summary'] !== '') {
+                                    $clone['summary'] = $tr['summary'];
+                                }
                                 $curProjEn['items'][] = $clone;
                             } else {
-                                if (trim((string) ($curProjEn['items'][$hasIdx]['title'] ?? '')) === '') {
-                                    $curProjEn['items'][$hasIdx]['title'] = $tr['title'];
+                                $ep = &$curProjEn['items'][$hasIdx];
+                                if (trim((string) ($ep['title'] ?? '')) === '' || trim((string) ($ep['title'] ?? '')) === $deTitle) {
+                                    $ep['title'] = $tr['title'];
                                 }
-                                if (trim((string) ($curProjEn['items'][$hasIdx]['tagline'] ?? '')) === '') {
-                                    $curProjEn['items'][$hasIdx]['tagline'] = $tr['tagline'];
+                                if (trim((string) ($ep['tagline'] ?? '')) === '' || trim((string) ($ep['tagline'] ?? '')) === $deTagline) {
+                                    $ep['tagline'] = $tr['tagline'];
                                 }
-                                $curProjEn['items'][$hasIdx]['summary'] = $tr['summary'];
+                                if ($tr['tags'] !== [] && (empty($ep['tags']) || $ep['tags'] === ($dp['tags'] ?? []))) {
+                                    $ep['tags'] = $tr['tags'];
+                                }
+                                if ($tr['status'] !== '' && (trim((string) ($ep['status'] ?? '')) === '' || trim((string) ($ep['status'] ?? '')) === trim((string) ($dp['status'] ?? '')))) {
+                                    $ep['status'] = $tr['status'];
+                                }
+                                if ($tr['role'] !== '' && (trim((string) ($ep['role'] ?? '')) === '' || trim((string) ($ep['role'] ?? '')) === trim((string) ($dp['role'] ?? '')))) {
+                                    $ep['role'] = $tr['role'];
+                                }
+                                if ($tr['body'] !== [] && (empty($ep['body']) || $ep['body'] === ($dp['body'] ?? []))) {
+                                    $ep['body'] = $tr['body'];
+                                }
+                                if (isset($dp['summary']) && $tr['summary'] !== '') {
+                                    $ep['summary'] = $tr['summary'];
+                                }
+                                unset($ep);
                             }
                             $enChanged = true;
                             $trBudget--;
@@ -2944,21 +3489,31 @@ if ($method === 'POST') {
     if ($action === 'create_user') {
         cms_require_admin();
         $name = trim((string) ($input['name'] ?? ''));
-        $email = trim((string) ($input['email'] ?? ''));
+        $email = strtolower(trim((string) ($input['email'] ?? '')));
         $password = (string) ($input['password'] ?? '');
         $role = in_array(($input['role'] ?? 'editor'), ['admin', 'editor'], true) ? (string) $input['role'] : 'editor';
-        if ($name === '' || $email === '' || strlen($password) < 8) {
-            cms_json(['ok' => false, 'error' => 'Bitte Name, E-Mail und ein Passwort mit mindestens 8 Zeichen angeben.'], 422);
+        if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            cms_json(['ok' => false, 'error' => 'Bitte einen Namen und eine gültige E-Mail-Adresse angeben.'], 422);
+        }
+        if ($pwErr = gs_validate_password_strength($password)) {
+            cms_json(['ok' => false, 'error' => $pwErr], 422);
+        }
+        $exists = $pdo->prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(:em) LIMIT 1');
+        $exists->execute([':em' => $email]);
+        if ($exists->fetchColumn()) {
+            cms_json(['ok' => false, 'error' => 'Diese E-Mail-Adresse ist bereits vergeben.'], 409);
         }
         try {
             $stmt = $pdo->prepare('INSERT INTO users (name, email, password_hash, role, created_at) VALUES (:name, :email, :hash, :role, :created_at)');
             $stmt->execute([
-                ':name'       => $name,
+                ':name'       => mb_substr($name, 0, 120),
                 ':email'      => $email,
-                ':hash'       => password_hash($password, PASSWORD_DEFAULT),
+                ':hash'       => password_hash($password, gs_password_algo()),
                 ':role'       => $role,
                 ':created_at' => date('c'),
             ]);
+            set_setting('gs_bootstrap_locked', '1');
+            cms_safe_log_audit(current_user(), 'create_user', $email . ' (' . $role . ')');
         } catch (Throwable $e) {
             cms_json(['ok' => false, 'error' => 'Diese E-Mail-Adresse ist bereits vergeben.'], 409);
         }
@@ -2976,8 +3531,17 @@ if ($method === 'POST') {
         if ($id === (int) ($cur['id'] ?? 0) && $role !== 'admin') {
             cms_json(['ok' => false, 'error' => 'Du kannst dir nicht selbst die Admin-Rolle entziehen.'], 400);
         }
+        if ($role !== 'admin' && !oidc_is_ready()) {
+            $adminCount = (int) $pdo->query("SELECT COUNT(*) FROM users WHERE role = 'admin' AND id != " . (int) $id)->fetchColumn();
+            if ($adminCount < 1) {
+                cms_json(['ok' => false, 'error' => 'Mindestens ein lokaler Administrator muss erhalten bleiben.'], 400);
+            }
+        }
         $stmt = $pdo->prepare('UPDATE users SET role = :role WHERE id = :id');
         $stmt->execute([':role' => $role, ':id' => $id]);
+        $pdo->prepare('UPDATE user_sessions SET revoked_at = :now WHERE user_id = :uid AND revoked_at IS NULL')
+            ->execute([':now' => date('c'), ':uid' => $id]);
+        cms_safe_log_audit($cur, 'update_user_role', 'Account #' . $id . ' -> ' . $role);
         cms_json(['ok' => true, 'users' => cms_load_users()]);
     }
 
@@ -2990,15 +3554,28 @@ if ($method === 'POST') {
         if ($targetId <= 0) {
             cms_json(['ok' => false, 'error' => 'Passwortänderung ist für SSO-Accounts nicht verfügbar.'], 400);
         }
+        if ($targetId === $curId) {
+            $curPw = (string) ($input['currentPassword'] ?? '');
+            $stCur = $pdo->prepare('SELECT password_hash FROM users WHERE id = :id LIMIT 1');
+            $stCur->execute([':id' => $curId]);
+            $curHash = (string) $stCur->fetchColumn();
+            if ($curHash === '' || !password_verify($curPw, $curHash)) {
+                cms_json(['ok' => false, 'error' => 'Bitte gib dein aktuelles Passwort korrekt ein.'], 401);
+            }
+        }
         $password = (string) ($input['password'] ?? '');
-        if (strlen($password) < 8) {
-            cms_json(['ok' => false, 'error' => 'Das neue Passwort muss mindestens 8 Zeichen lang sein.'], 422);
+        if ($pwErr = gs_validate_password_strength($password)) {
+            cms_json(['ok' => false, 'error' => $pwErr], 422);
         }
         $stmt = $pdo->prepare('UPDATE users SET password_hash = :hash WHERE id = :id');
         $stmt->execute([
-            ':hash' => password_hash($password, PASSWORD_DEFAULT),
+            ':hash' => password_hash($password, gs_password_algo()),
             ':id'   => $targetId,
         ]);
+        $curSid = session_id();
+        $pdo->prepare('UPDATE user_sessions SET revoked_at = :now WHERE user_id = :uid AND session_id != :sid AND revoked_at IS NULL')
+            ->execute([':now' => date('c'), ':uid' => $targetId, ':sid' => $curSid]);
+        cms_safe_log_audit(current_user(), 'change_password', 'Passwort aktualisiert (Account #' . $targetId . ')');
         cms_json(['ok' => true, 'users' => is_admin() ? cms_load_users() : []]);
     }
 
@@ -3013,8 +3590,18 @@ if ($method === 'POST') {
         if ($count <= 1) {
             cms_json(['ok' => false, 'error' => 'Der letzte verbleibende Account kann nicht gelöscht werden.'], 400);
         }
+        if (!oidc_is_ready()) {
+            $adminCount = (int) $pdo->query("SELECT COUNT(*) FROM users WHERE role = 'admin' AND id != " . (int) $id)->fetchColumn();
+            if ($adminCount < 1) {
+                cms_json(['ok' => false, 'error' => 'Der letzte lokale Administrator kann nicht gelöscht werden.'], 400);
+            }
+        }
+        $pdo->prepare('UPDATE user_sessions SET revoked_at = :now WHERE user_id = :uid AND revoked_at IS NULL')
+            ->execute([':now' => date('c'), ':uid' => $id]);
+        $pdo->prepare('DELETE FROM api_tokens WHERE user_id = :uid')->execute([':uid' => $id]);
         $stmt = $pdo->prepare('DELETE FROM users WHERE id = :id');
         $stmt->execute([':id' => $id]);
+        cms_safe_log_audit($cur, 'delete_user', 'Account #' . $id . ' gelöscht');
         cms_json(['ok' => true, 'users' => cms_load_users()]);
     }
 
@@ -3046,15 +3633,28 @@ if ($method === 'POST') {
             'oidc_admin_group',
             'oidc_editor_group',
             'oidc_allow_local_fallback',
+            'nordik_ui_theme',
         ];
         foreach ($allowedSettings as $sk) {
             if (array_key_exists($sk, $settings)) {
-                if (($sk === 'gemini_api_key' || $sk === 'cloud_core_secret' || $sk === 'smtp_pass') && trim((string) $settings[$sk]) === '') {
+                $val = trim((string) $settings[$sk]);
+                if (in_array($sk, ['gemini_api_key', 'cloud_core_secret', 'smtp_pass', 'oidc_client_secret'], true) && $val === '') {
                     continue;
                 }
-                set_setting($sk, trim((string) $settings[$sk]));
+                if ($sk === 'turnstile_secret_key' && $val === '') {
+                    $tsSite = trim((string) ($settings['turnstile_site_key'] ?? get_setting('turnstile_site_key', '')));
+                    if ($tsSite !== '') {
+                        continue;
+                    }
+                }
+                set_setting($sk, $val);
             }
         }
+        if (get_setting('oidc_enabled', '0') === '1') {
+            set_setting('gs_bootstrap_locked', '1');
+        }
+        unset($_SESSION['oidc_discovery'], $_SESSION['oidc_jwks']);
+        cms_safe_log_audit(current_user(), 'save_system_settings', 'System- & Authentik-Konfiguration aktualisiert');
         cms_json([
             'ok'             => true,
             'systemSettings' => cms_load_system_settings(),
@@ -3102,7 +3702,7 @@ if ($method === 'POST') {
         if (array_key_exists('site_url', $settings)) {
             set_setting('site_url', (string) $settings['site_url']);
         }
-        $res = notify_discord('test', ['subject' => 'Webhook-Test aus dem Gamet Studios CMSS'], true);
+        $res = notify_discord('test', ['subject' => 'Webhook-Test aus Gamet Studios Nordik'], true);
         cms_json([
             'ok'             => $res['ok'],
             'error'          => $res['error'] ?? '',
@@ -3252,6 +3852,7 @@ if ($method === 'POST') {
     }
 
     if ($action === 'setup_totp') {
+        gs_ensure_session();
         $cur = current_user();
         if (($cur['auth_provider'] ?? 'local') !== 'local') {
             cms_json(['ok' => false, 'error' => '2FA ist für lokale Accounts gedacht (Authentik regelt 2FA zentral).'], 400);
@@ -3266,6 +3867,7 @@ if ($method === 'POST') {
     }
 
     if ($action === 'verify_enable_totp') {
+        gs_ensure_session();
         $cur = current_user();
         $pending = (string) ($_SESSION['pending_totp_secret'] ?? '');
         $code = trim((string) ($input['code'] ?? ''));
