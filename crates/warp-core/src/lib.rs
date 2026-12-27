@@ -249,6 +249,21 @@ impl CoreService {
         Ok(rule)
     }
 
+    pub fn delete_redirect(&self, slug: &str) -> Result<bool, CoreError> {
+        let norm = Self::normalize_redirect_slug(slug);
+        if norm.is_empty() {
+            return Ok(false);
+        }
+        let mut deleted = self.db.store_delete("redirects", &norm)?;
+        if !deleted {
+            let lower = norm.to_lowercase();
+            if lower != norm {
+                deleted = self.db.store_delete("redirects", &lower)?;
+            }
+        }
+        Ok(deleted)
+    }
+
     pub fn get_redirect(&self, slug: &str) -> Result<Option<RedirectRule>, CoreError> {
         let norm = Self::normalize_redirect_slug(slug);
         if norm.is_empty() {

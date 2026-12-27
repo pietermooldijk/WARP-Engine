@@ -293,7 +293,16 @@ pub async fn handle_robots_txt(State(state): State<HttpState>) -> Response {
 /// Prüft, ob ein URL-Pfad auf geschützte Systemordner, Dotfiles oder sensible Erweiterungen zeigt.
 pub fn is_forbidden_path(path: &str) -> bool {
     let lower = path.to_lowercase();
-    for forbidden in ["/storage", "/includes", "/tools", "/control", "/warp-engine", "/warp-poc"] {
+    for forbidden in [
+        "/admin",
+        "/storage",
+        "/includes",
+        "/tools",
+        "/control",
+        "/warp-engine",
+        "/warp-poc",
+        "/nordik-cms",
+    ] {
         if lower == forbidden || lower.starts_with(&format!("{forbidden}/")) {
             return true;
         }
@@ -303,7 +312,10 @@ pub fn is_forbidden_path(path: &str) -> bool {
             return true;
         }
     }
-    for ext in [".db", ".sqlite", ".sqlite3", ".wal", ".shm", ".py", ".sh", ".sql", ".env", ".log", ".pem", ".key"] {
+    for ext in [
+        ".php", ".phtml", ".db", ".sqlite", ".sqlite3", ".wal", ".shm", ".py", ".sh", ".sql",
+        ".env", ".log", ".pem", ".key", ".bak", ".old", ".toml", ".rs",
+    ] {
         if lower.ends_with(ext) {
             return true;
         }

@@ -7,11 +7,12 @@ use axum::{
     body::{to_bytes, Body},
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
+    middleware::{self, Next},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use futures_util::stream::Stream;
@@ -84,6 +85,7 @@ pub fn build_router(mut state: HttpState, static_root: Option<&Path>) -> Router 
         .route("/api/v1/auth/me", get(v1_me))
         .route("/api/v1/redirects", get(v1_redirects_list).post(v1_redirects_save))
         .route("/api/v1/redirects/404-hits", get(v1_404_hits_list))
+        .route("/api/v1/redirects/*slug", delete(v1_redirects_delete))
         .route("/api/v1/analytics/summary", get(v1_analytics_summary))
         .route("/api/v1/webhooks", get(v1_webhooks_list).post(v1_webhooks_create))
         .route("/api/v1/audit", get(v1_audit_list))
@@ -100,7 +102,34 @@ pub fn build_router(mut state: HttpState, static_root: Option<&Path>) -> Router 
         .route("/robots.txt", get(legacy::handle_robots_txt))
         // Clean-URLs, statische Dateien, Security-Sperren & 404-Handler
         .fallback(get(legacy::serve_static_clean_urls))
+        .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
+}
+
+/// Globale Sicherheits-Header für alle HTTP-Antworten (HTML, API, Assets).
+pub async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    h.entry(header::X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("SAMEORIGIN"));
+    h.entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("strict-origin-when-cross-origin"));
+    h.entry("permissions-policy")
+        .or_insert(HeaderValue::from_static("camera=(), microphone=(), geolocation=()"));
+    h.entry("cross-origin-opener-policy")
+        .or_insert(HeaderValue::from_static("same-origin"));
+    resp
+}
+
+/// Erkennt HTTPS hinter Reverse-Proxies (Plesk/nginx `X-Forwarded-Proto: https`).
+pub fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
 }
 
 async fn v1_events_stream(
@@ -269,7 +298,8 @@ async fn v1_login(
             "csrf": state.csrf_secret.as_str(),
         }),
     );
-    let cookie = format!("{SESSION_COOKIE_NAME}={sid}; Path=/; HttpOnly; SameSite=Lax");
+    let secure = if is_https_request(&headers) { "; Secure" } else { "" };
+    let cookie = format!("{SESSION_COOKIE_NAME}={sid}; Path=/; HttpOnly; SameSite=Lax{secure}");
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
@@ -281,7 +311,8 @@ async fn v1_logout(State(state): State<HttpState>, headers: HeaderMap) -> Respon
         let _ = state.auth.revoke_session_by_token(&sid);
     }
     let mut resp = json_resp(StatusCode::OK, json!({"ok": true}));
-    let clear = format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    let secure = if is_https_request(&headers) { "; Secure" } else { "" };
+    let clear = format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}");
     if let Ok(val) = HeaderValue::from_str(&clear) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
@@ -414,6 +445,24 @@ async fn v1_redirects_save(
     match state.core.save_redirect(rule) {
         Ok(saved) => json_resp(StatusCode::OK, json!({"ok": true, "redirect": saved})),
         Err(e) => json_resp(StatusCode::UNPROCESSABLE_ENTITY, json!({"ok": false, "error": e.to_string()})),
+    }
+}
+
+async fn v1_redirects_delete(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    AxumPath(slug): AxumPath<String>,
+) -> Response {
+    let Some(user) = resolve_active_user(&headers, &state) else {
+        return json_resp(StatusCode::UNAUTHORIZED, json!({"ok": false, "error": "Nicht angemeldet."}));
+    };
+    if !AuthService::can_scope(&user, "content") {
+        return json_resp(StatusCode::FORBIDDEN, json!({"ok": false, "error": "Fehlende Berechtigung."}));
+    }
+    match state.core.delete_redirect(&slug) {
+        Ok(true) => json_resp(StatusCode::OK, json!({"ok": true, "deleted": slug})),
+        Ok(false) => json_resp(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Weiterleitung nicht gefunden."})),
+        Err(e) => json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({"ok": false, "error": e.to_string()})),
     }
 }
 
