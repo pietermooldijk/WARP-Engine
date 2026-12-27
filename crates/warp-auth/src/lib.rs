@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use warp_crypto::{
-    hash_password, password_needs_rehash, random_b64url, random_hex, sha256_hex, totp_verify,
-    verify_password,
+    decrypt_v2, encrypt_v2, hash_password, is_encrypted_v2, password_needs_rehash, random_b64url,
+    random_hex, sha256_hex, totp_verify, verify_password,
 };
 use warp_db::{DbError, WarpDb};
 
@@ -240,10 +240,24 @@ impl AuthService {
         }
 
         if totp_enabled != 0 && !totp_secret.is_empty() {
-            let code = totp_code.unwrap_or("");
-            if !totp_verify(&totp_secret, code, 1) {
+            let code = totp_code.unwrap_or("").trim();
+            // TOTP-Secret transparent entschlüsseln (enc:v2:) oder Legacy-Klartext lesen
+            let plain_secret = if is_encrypted_v2(&totp_secret) {
+                let aad = format!("user_totp:{id}");
+                decrypt_v2(&totp_secret, self.db.master_key(), &aad)
+                    .map_err(|_| AuthError::TotpRequiredOrInvalid)?
+            } else {
+                totp_secret.clone()
+            };
+            if !totp_verify(&plain_secret, code, 1) {
                 return Err(AuthError::TotpRequiredOrInvalid);
             }
+            // TOTP Replay-Schutz (Audit Low 1): Code darf innerhalb von 60s nur 1x verwendet werden
+            let replay_key = format!("totp_used:{id}:{}", sha256_hex(code.as_bytes()));
+            if self.db.cache_get(&replay_key).ok().flatten().is_some() {
+                return Err(AuthError::TotpRequiredOrInvalid);
+            }
+            let _ = self.db.cache_set(&replay_key, &serde_json::json!(true), 60);
         }
 
         // Transparentes Upgrade von PHP bcrypt ($2y$) auf Argon2id
@@ -268,10 +282,19 @@ impl AuthService {
     }
 
     pub fn set_totp(&self, user_id: i64, secret: &str, enabled: bool) -> Result<(), AuthError> {
+        // TOTP-Secret immer verschlüsselt (enc:v2:) mit User-AAD in SQLite speichern (Audit Low 1)
+        let stored = if secret.trim().is_empty() {
+            String::new()
+        } else if is_encrypted_v2(secret) {
+            secret.to_string()
+        } else {
+            let aad = format!("user_totp:{user_id}");
+            encrypt_v2(secret.trim(), self.db.master_key(), &aad)?
+        };
         let conn = self.db.conn()?;
         conn.execute(
             "UPDATE users SET totp_secret = ?1, totp_enabled = ?2 WHERE id = ?3",
-            params![secret, if enabled { 1 } else { 0 }, user_id],
+            params![stored, if enabled { 1 } else { 0 }, user_id],
         )?;
         Ok(())
     }

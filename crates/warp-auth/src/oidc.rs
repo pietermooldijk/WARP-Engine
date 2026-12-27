@@ -279,18 +279,20 @@ pub async fn handle_callback(
     })
 }
 
+/// Fail-Closed-Rollenzuordnung (Fix H3): Ohne explizit konfigurierte Admin- oder
+/// Editor-Gruppe wird der SSO-Zugang strikt verweigert (niemals automatischer Admin!).
 pub fn resolve_role_from_groups(
     groups: &[String],
     admin_group: &str,
     editor_group: &str,
 ) -> Option<String> {
-    if admin_group.is_empty() && editor_group.is_empty() {
-        return Some("editor".into());
+    if admin_group.trim().is_empty() && editor_group.trim().is_empty() {
+        return None;
     }
-    if !admin_group.is_empty() && groups.iter().any(|g| g.eq_ignore_ascii_case(admin_group)) {
+    if !admin_group.trim().is_empty() && groups.iter().any(|g| g.eq_ignore_ascii_case(admin_group.trim())) {
         return Some("admin".into());
     }
-    if !editor_group.is_empty() && groups.iter().any(|g| g.eq_ignore_ascii_case(editor_group)) {
+    if !editor_group.trim().is_empty() && groups.iter().any(|g| g.eq_ignore_ascii_case(editor_group.trim())) {
         return Some("editor".into());
     }
     None
@@ -326,6 +328,11 @@ mod tests {
         assert_eq!(
             resolve_role_from_groups(&["GS-ADMINS".into()], "gs-admins", "gs-editors"),
             Some("admin".into())
+        );
+        // Fix H3: Ohne konfigurierte Gruppen muss der Zugang verweigert werden (Fail-Closed)
+        assert_eq!(
+            resolve_role_from_groups(&["anything".into()], "", ""),
+            None
         );
     }
 }

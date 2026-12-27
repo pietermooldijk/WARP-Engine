@@ -153,7 +153,7 @@ impl WarpDb {
                     name TEXT NOT NULL,
                     email TEXT NOT NULL UNIQUE,
                     password_hash TEXT NOT NULL,
-                    role TEXT NOT NULL DEFAULT "admin",
+                    role TEXT NOT NULL DEFAULT "editor",
                     created_at TEXT NOT NULL,
                     totp_secret TEXT NOT NULL DEFAULT "",
                     totp_enabled INTEGER NOT NULL DEFAULT 0

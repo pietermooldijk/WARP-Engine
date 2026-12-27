@@ -69,19 +69,49 @@ pub async fn legacy_submit_post(
         return json_resp(StatusCode::OK, json!({"ok": true}));
     }
 
+    // Rate-Limit für Formular-Einsendungen (Audit M6: max. 10 / 15 Min. pro IP)
+    let client_ip = if std::env::var("WARP_TRUST_PROXY").as_deref() == Ok("1") {
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .unwrap_or("127.0.0.1")
+    } else {
+        "127.0.0.1"
+    };
+    if !state
+        .auth
+        .check_rate_limit("submit", client_ip, 10, 900)
+        .unwrap_or(true)
+    {
+        return json_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"ok": false, "error": "rate_limited"}),
+        );
+    }
+
     let form_key = match fields.remove("_form").as_deref() {
         Some("careers") => "careers".to_string(),
         _ => "contact".to_string(),
     };
     fields.remove("_hp");
-    fields.remove("consent");
+    let consent_val = fields.remove("consent").unwrap_or_default();
+    fields.insert("_consent_recorded".into(), if consent_val.is_empty() { "false".into() } else { "true".into() });
 
     let name = fields.get("name").cloned().unwrap_or_default();
     let email = fields.get("email").cloned().unwrap_or_default();
-    if name.is_empty() || email.is_empty() {
+    if name.is_empty() || email.is_empty() || !is_valid_email(&email) {
         return json_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
-            json!({"ok": false, "error": "missing_fields"}),
+            json!({"ok": false, "error": "invalid_or_missing_fields"}),
+        );
+    }
+    // Feldlängen-Limit gegen Speicher-/Log-Missbrauch (Audit M6)
+    if name.len() > 200 || email.len() > 254 || fields.values().any(|v| v.len() > 5000) {
+        return json_resp(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"ok": false, "error": "field_too_long"}),
         );
     }
 
@@ -173,15 +203,24 @@ pub async fn legacy_oidc_get(
         );
     }
 
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost");
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("https");
-    let redirect_uri = format!("{proto}://{host}/api/oidc.php?action=callback");
+    // Fix H5 (Host-Header-Spoofing): Bevorzuge konfigurierte `site_url` aus dem Vault!
+    let configured_site = state
+        .db
+        .get_setting("site_url")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let base_url = if configured_site.starts_with("https://") || configured_site.starts_with("http://") {
+        configured_site.trim_end_matches('/').to_string()
+    } else {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .filter(|h| h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')))
+            .unwrap_or("localhost");
+        format!("https://{host}")
+    };
+    let redirect_uri = format!("{base_url}/api/oidc.php?action=callback");
 
     match q.action.as_deref().unwrap_or("login") {
         "login" => match oidc::build_authorization_url(&cfg, &redirect_uri, &state.db, &state.http).await {
@@ -415,6 +454,17 @@ fn serve_file_bytes(path: &Path) -> Response {
         bytes,
     )
         .into_response()
+}
+
+fn is_valid_email(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() < 5 || trimmed.len() > 254 || trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
 }
 
 fn parse_form_urlencoded(body: &str) -> HashMap<String, String> {
