@@ -11,6 +11,10 @@
 - **Security Hardening:** Globale HTTP-Sicherheitsheader-Middleware (`nosniff`, `SAMEORIGIN`, `Referrer-Policy`, `Permissions-Policy`, `COOP`), direkte `403`-Sperre für `/admin/` und Quellcode-Dateien (`.php`, `.py`, `.rs`, `.toml`, `.bak`), dynamisches `; Secure`-Cookie-Flag hinter HTTPS-Reverse-Proxies (`X-Forwarded-Proto: https`).
 - **Routing API:** Neuer authentifizierter Endpunkt `DELETE /api/v1/redirects/*slug` inkl. `CoreService::delete_redirect`.
 
+## [3.0.1] — 2026-12-28
+- **OIDC User-Provisioning & Session-Fix:** `AuthService::provision_oidc_user()` legt Authentik/OIDC-Benutzer beim Callback sauber in `users` an (oder synchronisiert Name & Rolle bestehender Accounts), sodass `verify_session` (`JOIN users`) nicht mehr ins Leere läuft (behebt OIDC-Login-Loop).
+- **HTTPS-Cookie-Härtung:** OIDC-Callback setzt das `warp_session`-Cookie hinter HTTPS-Proxies jetzt automatisch mit `; Secure` und protokolliert den SSO-Login im Audit-Log.
+
 ## [3.0.0] — 2026-12-28
 - **Auto-Encryption Helper:** `WarpDb::encrypt_plaintext_secrets()` zum automatischen Hochverschlüsseln verbliebener Alt-Secrets auf `enc:v2:`.
 - **Favicon-Fallback:** Automatisches Ausliefern von `/favicon.ico` aus `data/site.json → brand.favicon` (Fallback `/assets/icons/favicon.png`) in `warp-http`.
