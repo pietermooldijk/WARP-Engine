@@ -10,3 +10,8 @@
 ## [3.0.0-alpha.2] — 2026-12-27
 - **Security Hardening:** Globale HTTP-Sicherheitsheader-Middleware (`nosniff`, `SAMEORIGIN`, `Referrer-Policy`, `Permissions-Policy`, `COOP`), direkte `403`-Sperre für `/admin/` und Quellcode-Dateien (`.php`, `.py`, `.rs`, `.toml`, `.bak`), dynamisches `; Secure`-Cookie-Flag hinter HTTPS-Reverse-Proxies (`X-Forwarded-Proto: https`).
 - **Routing API:** Neuer authentifizierter Endpunkt `DELETE /api/v1/redirects/*slug` inkl. `CoreService::delete_redirect`.
+
+## [3.0.0] — 2026-12-28
+- **Auto-Encryption Helper:** `WarpDb::encrypt_plaintext_secrets()` zum automatischen Hochverschlüsseln verbliebener Alt-Secrets auf `enc:v2:`.
+- **Favicon-Fallback:** Automatisches Ausliefern von `/favicon.ico` aus `data/site.json → brand.favicon` (Fallback `/assets/icons/favicon.png`) in `warp-http`.
+- **Release-Bump:** Workspace-Version auf `3.0.0` angehoben.
