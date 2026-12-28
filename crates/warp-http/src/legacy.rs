@@ -241,7 +241,17 @@ pub async fn legacy_oidc_get(
                 return json_resp(StatusCode::BAD_REQUEST, json!({"ok": false, "error": "Ungültiger OIDC-Callback."}));
             }
             match oidc::handle_callback(&cfg, code, st, &state.db, &state.http).await {
-                Ok(user) => {
+                Ok(oidc_user) => {
+                    let Ok(user) = state.auth.provision_oidc_user(
+                        &oidc_user.name,
+                        &oidc_user.email,
+                        &oidc_user.role,
+                    ) else {
+                        return json_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"ok": false, "error": "OIDC-Benutzer konnte nicht provisioniert werden."}),
+                        );
+                    };
                     let ip = headers
                         .get("x-forwarded-for")
                         .and_then(|v| v.to_str().ok())
@@ -253,10 +263,18 @@ pub async fn legacy_oidc_get(
                     let Ok(sid) = state.auth.create_session(&user, ip, ua) else {
                         return json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({"ok": false, "error": "Session-Fehler."}));
                     };
+                    let _ = state.jobs.log_audit(
+                        &user.name,
+                        &user.email,
+                        &user.role,
+                        "auth.oidc_login",
+                        "Authentik SSO Anmeldung",
+                    );
                     let mut resp = Response::new(Body::empty());
                     *resp.status_mut() = StatusCode::FOUND;
                     resp.headers_mut().insert(header::LOCATION, HeaderValue::from_static("/cms/"));
-                    let cookie = format!("{SESSION_COOKIE_NAME}={sid}; Path=/; HttpOnly; SameSite=Lax");
+                    let secure = if crate::is_https_request(&headers) { "; Secure" } else { "" };
+                    let cookie = format!("{SESSION_COOKIE_NAME}={sid}; Path=/; HttpOnly; SameSite=Lax{secure}");
                     if let Ok(val) = HeaderValue::from_str(&cookie) {
                         resp.headers_mut().insert(header::SET_COOKIE, val);
                     }
