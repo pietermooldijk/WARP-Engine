@@ -394,6 +394,31 @@ impl WarpDb {
                 upgraded += 1;
             }
         }
+
+        // Auch evtl. verbliebene Legacy-Klartext-TOTP-Secrets in `users` auf enc:v2: verschlüsseln
+        let conn = self.conn()?;
+        let totp_rows: Vec<(i64, String)> = conn
+            .prepare("SELECT id, totp_secret FROM users WHERE totp_secret != ''")
+            .and_then(|mut s| {
+                Ok(s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                    .filter_map(Result::ok)
+                    .collect())
+            })
+            .unwrap_or_default();
+        for (uid, raw_totp) in totp_rows {
+            let trimmed = raw_totp.trim();
+            if !trimmed.is_empty() && !is_encrypted_v2(trimmed) {
+                let aad = format!("user_totp:{uid}");
+                if let Ok(enc) = encrypt_v2(trimmed, &self.master_key, &aad) {
+                    if conn
+                        .execute("UPDATE users SET totp_secret = ?1 WHERE id = ?2", params![enc, uid])
+                        .is_ok()
+                    {
+                        upgraded += 1;
+                    }
+                }
+            }
+        }
         Ok(upgraded)
     }
 
