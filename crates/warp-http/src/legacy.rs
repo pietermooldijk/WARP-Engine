@@ -360,6 +360,28 @@ pub async fn serve_static_clean_urls(
     let rel = sanitize_rel_path(path);
     let candidate = root.join(&rel);
 
+    // Automatisches /favicon.ico-Fallback aus data/site.json -> brand.favicon (oder /assets/icons/favicon.png)
+    if lower == "/favicon.ico" && !candidate.is_file() {
+        let configured = std::fs::read_to_string(root.join("data/site.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| {
+                v.get("brand")
+                    .and_then(|b| b.get("favicon"))
+                    .and_then(|f| f.as_str())
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| "/assets/icons/favicon.png".into());
+        let fav_path = root.join(sanitize_rel_path(&configured));
+        if fav_path.is_file() {
+            return serve_file_bytes(&fav_path);
+        }
+        let fallback_fav = root.join("assets/icons/favicon.png");
+        if fallback_fav.is_file() {
+            return serve_file_bytes(&fallback_fav);
+        }
+    }
+
     // Exakte Datei
     if !rel.as_os_str().is_empty() && candidate.is_file() {
         return serve_file_bytes(&candidate);
