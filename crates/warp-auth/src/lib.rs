@@ -303,6 +303,65 @@ impl AuthService {
     // Datenbankgestützte Sessions (kein PHP-Dateisystem)
     // ------------------------------------------------------------------------
 
+    /// Provisioniert oder aktualisiert einen per OIDC/Authentik authentifizierten Benutzer
+    /// in der lokalen `users`-Tabelle, damit `user_sessions JOIN users` und Rollen-Checks
+    /// (inkl. Control Hub) zuverlässig funktionieren.
+    pub fn provision_oidc_user(
+        &self,
+        name: &str,
+        email: &str,
+        role: &str,
+    ) -> Result<AuthUser, AuthError> {
+        if !matches!(role, "admin" | "editor") {
+            return Err(AuthError::InvalidRole);
+        }
+        let clean_email = email.trim().to_lowercase();
+        if clean_email.is_empty() {
+            return Err(AuthError::InvalidCredentials);
+        }
+        let clean_name = if name.trim().is_empty() {
+            clean_email.clone()
+        } else {
+            name.trim().to_string()
+        };
+
+        let conn = self.db.conn()?;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM users WHERE LOWER(email) = LOWER(?1) LIMIT 1",
+                params![clean_email],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let id = if let Some(uid) = existing {
+            conn.execute(
+                "UPDATE users SET name = ?1, role = ?2 WHERE id = ?3",
+                params![clean_name, role, uid],
+            )?;
+            uid
+        } else {
+            let random_pw = random_hex(32);
+            let hash = hash_password(&random_pw)?;
+            let now = chrono::Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO users (name, email, password_hash, role, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![clean_name, clean_email, hash, role, now],
+            )?;
+            conn.last_insert_rowid()
+        };
+
+        Ok(AuthUser {
+            id,
+            name: clean_name,
+            email: clean_email,
+            role: role.to_string(),
+            auth_provider: "oidc".into(),
+            token_id: None,
+            token_scopes: None,
+        })
+    }
+
     pub fn create_session(
         &self,
         user: &AuthUser,
@@ -656,5 +715,33 @@ mod tests {
         let reset = auth.create_password_reset(uid, 600).unwrap();
         assert_eq!(auth.consume_password_reset(&reset, "NewPass!2026").unwrap(), uid);
         assert!(auth.consume_password_reset(&reset, "Replay!").is_err());
+    }
+
+    #[test]
+    fn oidc_provision_and_session_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = WarpDb::open(dir.path().join("oidc_auth.sqlite"), MasterKey::generate()).unwrap();
+        let auth = AuthService::new(db);
+
+        // Erster OIDC-Login legt Benutzer an (id > 0) und Session verifiziert sauber
+        let u1 = auth
+            .provision_oidc_user("Jay", "j.hess@gametstudios.media", "admin")
+            .unwrap();
+        assert!(u1.id > 0);
+        assert_eq!(u1.role, "admin");
+        let sid = auth.create_session(&u1, "127.0.0.1", "Safari/18").unwrap();
+        let verified = auth.verify_session(&sid).unwrap().expect("OIDC session must verify");
+        assert_eq!(verified.id, u1.id);
+        assert_eq!(verified.email, "j.hess@gametstudios.media");
+        assert_eq!(verified.role, "admin");
+
+        // Zweiter OIDC-Login aktualisiert Name/Rolle ohne doppelten Benutzer
+        let u2 = auth
+            .provision_oidc_user("Jay H.", "J.HESS@gametstudios.media", "editor")
+            .unwrap();
+        assert_eq!(u2.id, u1.id);
+        assert_eq!(u2.role, "editor");
+        let verified2 = auth.verify_session(&sid).unwrap().unwrap();
+        assert_eq!(verified2.role, "editor");
     }
 }
